@@ -105,9 +105,50 @@ pub fn mark_used(id: u32) {
 pub fn is_used(id: u32) -> bool {
     USED_IN_ENCODER.with(|u| u.borrow().contains(&id))
 }
+thread_local! {
+    /// Statistics for the fps line: the opcode being executed, submits per opcode and render passes begun.
+    pub static CURRENT_OP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub static SUBMITS: std::cell::RefCell<[u32; 64]> = const { std::cell::RefCell::new([0; 64]) };
+    pub static PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// "op:count" of the opcodes that submitted since the last call, most first, and the passes begun.
+pub fn take_stats() -> (String, u32) {
+    let mut v: Vec<(usize, u32)> = SUBMITS.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = s
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        *s = [0; 64];
+        v
+    });
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let text = v
+        .iter()
+        .take(6)
+        .map(|(op, n)| format!("{op}:{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (text, PASSES.with(|p| p.replace(0)))
+}
 pub fn flush(queue: &Queue, encoder: &mut Option<CommandEncoder>) {
+    let resolves = record_resolves(encoder); // into this encoder: no command buffer of their own
     if let Some(e) = encoder.take() {
         queue.submit([e.finish()]);
+        SUBMITS.with(|s| s.borrow_mut()[CURRENT_OP.with(|o| o.get()) as usize & 63] += 1);
+    }
+    if let Some((layout, map)) = resolves {
+        map_resolves(layout, map);
+    }
+    let events = PENDING_EVENTS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if !events.is_empty() {
+        queue.on_submitted_work_done(move || {
+            for (memory, addr, result, seq) in &events {
+                query_store(memory, *addr, *result, *seq);
+            }
+        });
     }
     USED_IN_ENCODER.with(|u| u.borrow_mut().clear());
 }
@@ -181,6 +222,12 @@ impl Resources {
     }
     pub fn query_slot(&mut self) -> Option<u32> {
         let id = self.active_query?;
+        // every slot handed out before the last resolving submit is free again (this query's own are not: it started after)
+        if QUERY_SLOTS_FREE.with(|f| f.replace(false))
+            && self.queries.get(&id).is_some_and(|q| q.slots.is_empty())
+        {
+            self.next_query = 0;
+        }
         if self.next_query >= 4096 {
             return None;
         }
@@ -1189,86 +1236,125 @@ impl Resources {
         });
         Ok(())
     }
+    /// site/wgpu_worker.js endQuery: nothing is submitted here. The result is resolved by commands added to the encoder at
+    /// its next submit (flush), all ended queries in one buffer; a submit, two buffers and a map per query cost ~27
+    /// submits a frame in the open world.
     fn end_query(
         &mut self,
         p: &[u32],
         memory: &Memory,
         device: &Device,
-        queue: &Queue,
-        e: &mut Option<CommandEncoder>,
+        _queue: &Queue,
+        _e: &mut Option<CommandEncoder>,
     ) -> Result<()> {
-        let Some(q) = self.queries.get(&p[0]) else {
+        let Some(q) = self.queries.get_mut(&p[0]) else {
             return Ok(());
         };
         if self.active_query == Some(p[0]) {
             self.active_query = None;
         }
-        let completion_memory = memory.clone();
-        let addr = q.addr;
-        let seq = p[1];
-        if matches!(q.kind, 1 | 5) && !q.slots.is_empty() {
-            let bytes = q.slots.len() as u64 * 8;
-            let resolved = device.create_buffer(&BufferDescriptor {
-                label: Some("occlusion resolve"),
-                size: bytes,
-                usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let rb = read_buffer(device, bytes);
-            let set = self.query_set.as_ref().unwrap();
-            // One active query at a time makes its slots consecutive. A single
-            // resolve also keeps the destination offset at WebGPU's 256-byte alignment.
-            encoder(device, e).resolve_query_set(
-                set,
-                q.slots[0]..q.slots[q.slots.len() - 1] + 1,
-                &resolved,
-                0,
-            );
-            encoder(device, e).copy_buffer_to_buffer(&resolved, 0, &rb, 0, bytes);
-            flush(queue, e);
-            // Mapping completes through device.poll; never stop draining the ring
-            // while the engine waits for a visibility result.
-            let mapped = rb.clone();
-            rb.slice(..).map_async(MapMode::Read, move |status| {
-                let result = if status.is_ok() {
-                    let data = mapped.slice(..).get_mapped_range().expect("mapped range");
-                    if data
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .any(|b| u64::from_le_bytes(*b) != 0)
-                    {
-                        65536
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                mapped.unmap();
-                query_store(&completion_memory, addr, result, seq);
-            });
+        let (addr, seq) = (q.addr, p[1]);
+        if matches!(q.kind, 1 | 5) {
+            let slots = std::mem::take(&mut q.slots);
+            match (&self.query_set, slots.is_empty()) {
+                (Some(set), false) => PENDING_RESOLVES.with(|l| {
+                    l.borrow_mut().push(PendingResolve {
+                        memory: memory.clone(),
+                        device: device.clone(),
+                        set: set.clone(),
+                        addr,
+                        seq,
+                        first: slots[0],
+                        count: slots.len() as u32,
+                    })
+                }),
+                _ => query_store(memory, addr, 0, seq),
+            }
         } else {
-            flush(queue, e);
-            // Event/timestamp queries complete after all earlier submitted work,
-            // exactly as worker onSubmittedWorkDone, without blocking producers.
+            // Event and timestamp queries complete once the GPU has caught up with the work submitted so far.
             let result = if q.kind == 2 {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_nanos() as u64
-            } else if matches!(q.kind, 1 | 5) {
-                0
             } else {
                 1
             };
-            queue
-                .on_submitted_work_done(move || query_store(&completion_memory, addr, result, seq));
-        }
-        if self.active_query.is_none() {
-            self.next_query = 0;
+            PENDING_EVENTS.with(|l| l.borrow_mut().push((memory.clone(), addr, result, seq)));
         }
         Ok(())
     }
+}
+struct PendingResolve {
+    memory: Memory,
+    device: Device,
+    set: wgpu::QuerySet,
+    addr: u64,
+    seq: u32,
+    /// One query is active at a time and takes its slots in order: they are consecutive.
+    first: u32,
+    count: u32,
+}
+thread_local! {
+    static PENDING_RESOLVES: std::cell::RefCell<Vec<PendingResolve>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_EVENTS: std::cell::RefCell<Vec<(Memory, u64, u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Set by a submit that resolved queries: every slot handed out before it is resolved, so the slots start over.
+    static QUERY_SLOTS_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Queries wait for a submit: the GPU thread submits when the ring runs dry so a waiting engine thread gets its answer.
+pub fn has_pending_queries() -> bool {
+    PENDING_RESOLVES.with(|l| !l.borrow().is_empty())
+        || PENDING_EVENTS.with(|l| !l.borrow().is_empty())
+}
+/// Records the resolves of the queries ended since the last submit at the end of the encoder being submitted.
+fn record_resolves(
+    e: &mut Option<CommandEncoder>,
+) -> Option<(Vec<(PendingResolve, u64)>, wgpu::Buffer)> {
+    let list = PENDING_RESOLVES.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if list.is_empty() {
+        return None;
+    }
+    let device = list[0].device.clone();
+    let mut bytes = 0u64;
+    let layout: Vec<(PendingResolve, u64)> = list
+        .into_iter()
+        .map(|r| {
+            let at = bytes;
+            bytes += (u64::from(r.count) * 8).div_ceil(256) * 256; // resolve offsets are 256-aligned
+            (r, at)
+        })
+        .collect();
+    let resolved = device.create_buffer(&BufferDescriptor {
+        label: Some("occlusion resolve"),
+        size: bytes,
+        usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let map = read_buffer(&device, bytes);
+    let enc = encoder(&device, e);
+    for (r, at) in &layout {
+        enc.resolve_query_set(&r.set, r.first..r.first + r.count, &resolved, *at);
+    }
+    enc.copy_buffer_to_buffer(&resolved, 0, &map, 0, bytes);
+    QUERY_SLOTS_FREE.with(|f| f.set(true));
+    Some((layout, map))
+}
+fn map_resolves(layout: Vec<(PendingResolve, u64)>, map: wgpu::Buffer) {
+    let mapped = map.clone();
+    map.slice(..).map_async(MapMode::Read, move |status| {
+        let data = status
+            .ok()
+            .and_then(|()| mapped.slice(..).get_mapped_range().ok());
+        for (r, at) in &layout {
+            let visible = data.as_ref().is_some_and(|d| {
+                d[*at as usize..*at as usize + r.count as usize * 8]
+                    .chunks_exact(8)
+                    .any(|b| b != [0; 8])
+            });
+            query_store(&r.memory, r.addr, if visible { 65536 } else { 0 }, r.seq);
+        }
+        drop(data);
+        mapped.unmap();
+    });
 }
 fn word_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()

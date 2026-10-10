@@ -1048,6 +1048,7 @@ impl DrawEngine {
                     timestamp_writes: None,
                 })
                 .forget_lifetime();
+            super::resources::PASSES.with(|p| p.set(p.get() + 1));
             self.open = Some((pass, pass_key));
         }
         let pass = &mut self.open.as_mut().unwrap().0;

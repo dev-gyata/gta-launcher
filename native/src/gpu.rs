@@ -223,6 +223,11 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     while !rt.stop.load(Ordering::Acquire) {
         let head = m.load(ring)?;
         if head == tail {
+            // nothing more is coming for now: an engine thread may be waiting for a query result
+            if resources::has_pending_queries() {
+                draws.end_pass(&queue);
+                presentation::flush(&queue, &mut encoder);
+            }
             device.poll(wgpu::PollType::Poll)?;
             m.store(ring + 20, 1)?;
             if m.load(ring)? == tail {
@@ -245,8 +250,9 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
         // Only draws and commands that record nothing (state, object descriptions, the start of a query) leave the render
         // pass open. Everything else uses the encoder or the queue: uploads in particular must not land in a
         // submission that still holds earlier draws reading the old contents.
+        resources::CURRENT_OP.with(|o| o.set(op));
         let keeps_pass = match op {
-            0 | 2 | 14..=33 | 45 => true,
+            0 | 2 | 14..=33 | 45 | 46 => true,
             // An upload interrupts only when a recorded draw uses that object (resources::is_used): the constant
             // buffers the game rewrites before almost every draw never do (they are copied into the uniform ring).
             12 | 13 => !resources::is_used(p[0]),
@@ -321,8 +327,10 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
                         status.fps = fps;
                         status.draws_per_frame = d;
                         status.validation_errors = validation;
+                        let (submits, passes) = resources::take_stats();
                         crate::emit(&format!(
-                            "[gpu] fps {fps:.1}, {d:.0} draws/frame; frames {frames}, skipped {}; validation errors {validation}; footprint {} MB; heap {} MB",
+                            "[gpu] fps {fps:.1}, {d:.0} draws/frame, {:.0} passes/frame, submits by opcode [{submits}] over {n} frames; frames {frames}, skipped {}; validation errors {validation}; footprint {} MB; heap {} MB",
+                            passes as f64 / n.max(1) as f64,
                             draws.skipped,
                             crate::footprint_mb(),
                             m.0.data_size() / 1048576
