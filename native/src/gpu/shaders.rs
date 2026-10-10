@@ -30,7 +30,8 @@ pub struct Pack {
 pub struct Shader {
     pub hash: String,
     pub sig: Vec<[u32; 4]>,
-    pub program: Option<Program>,
+    /// Shared: a draw looks its programs up twice and must not copy the WGSL text each time.
+    pub program: Option<std::sync::Arc<Program>>,
 }
 #[derive(Clone)]
 pub struct Program {

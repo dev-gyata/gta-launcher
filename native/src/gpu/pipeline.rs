@@ -129,13 +129,14 @@ pub struct DrawEngine {
     sources: Sources,
     shaders: HashMap<u32, Shader>,
     pipelines: HashMap<Vec<u32>, Pending>,
-    compute: HashMap<String, (ComputePipeline, BindGroupLayout, Program)>,
+    compute: HashMap<String, (ComputePipeline, BindGroupLayout, Arc<Program>)>,
     bgs: HashMap<Vec<u64>, BindGroup>,
     ring: UniformRing,
     zero: Buffer,
     sampler: Sampler,
     cmp_sampler: Sampler,
     dummy: HashMap<String, TextureView>,
+    compute_variants: HashMap<(u32, Vec<Option<TextureFormat>>), Arc<Program>>,
     proxies: super::proxies::Proxies,
     /// The render pass draws are recorded into, kept open while the targets stay the same (site/wgpu_worker.js keeps
     /// its pass the same way). A pass per draw loads and stores every attachment each time: on a tile-based GPU that
@@ -228,6 +229,7 @@ impl DrawEngine {
                 ..Default::default()
             }),
             dummy: HashMap::new(),
+            compute_variants: HashMap::new(),
             open: None,
             proxies: super::proxies::Proxies::new(),
         })
@@ -293,12 +295,12 @@ impl DrawEngine {
         }
         Ok(true)
     }
-    fn program(&mut self, id: u32, d: &Device, q: &Queue) -> Result<Option<Program>> {
+    fn program(&mut self, id: u32, d: &Device, q: &Queue) -> Result<Option<Arc<Program>>> {
         let Some(s) = self.shaders.get_mut(&id) else {
             return Ok(None);
         };
         if s.program.is_none() {
-            s.program = self.sources.load(&s.hash, d, q)?;
+            s.program = self.sources.load(&s.hash, d, q)?.map(Arc::new);
         }
         Ok(s.program.clone())
     }
@@ -721,7 +723,7 @@ impl DrawEngine {
                         let alpha = blend.as_ref().is_some_and(|w| w[0] != 0);
                         let (vt, pt) = shaders::variants(
                             &v,
-                            pixel.as_ref(),
+                            pixel.as_deref(),
                             d.limits().max_inter_stage_shader_variables,
                             alpha && samples == 1,
                         );
@@ -1139,10 +1141,28 @@ impl DrawEngine {
         e: &mut Option<CommandEncoder>,
     ) -> Result<()> {
         let id = self.state.shader[2];
-        let Some(mut prog) = self.program(id, d, q)? else {
+        let Some(shared) = self.program(id, d, q)? else {
             self.skipped += 1;
             return Ok(());
         };
+        // The WGSL is rewritten for the formats of the bound storage textures and parsed again: once per (shader,
+        // formats), not per dispatch (the parse was a third of the GPU thread).
+        let formats: Vec<Option<TextureFormat>> = shared
+            .bindings
+            .iter()
+            .filter(|b| b.kind == "storage-texture")
+            .map(|b| {
+                r.views
+                    .get(&self.state.uav[2][b.binding.saturating_sub(160) as usize])
+                    .and_then(|v| r.textures.get(&v.res))
+                    .map(|t| t.format)
+            })
+            .collect();
+        let variant_key = (id, formats);
+        if let Some(cached) = self.compute_variants.get(&variant_key) {
+            return self.dispatch_program(cached.clone(), p, r, d, q, e);
+        }
+        let mut prog = (*shared).clone();
         for b in prog.bindings.clone() {
             if b.kind == "storage-texture" {
                 let slot = b.binding.saturating_sub(160) as usize;
@@ -1165,7 +1185,23 @@ impl DrawEngine {
             }
         }
         prog.bindings = shaders::parse(&prog.text).0;
-        let key = prog.text.clone();
+        let prog = Arc::new(prog);
+        self.compute_variants.insert(variant_key, prog.clone());
+        self.dispatch_program(prog, p, r, d, q, e)
+    }
+    #[allow(clippy::too_many_arguments)] // Immediate-context protocol arguments.
+    fn dispatch_program(
+        &mut self,
+        prog: Arc<Program>,
+        p: &[u32],
+        r: &mut Resources,
+        d: &Device,
+        q: &Queue,
+        e: &mut Option<CommandEncoder>,
+    ) -> Result<()> {
+        let key = prog.label.clone()
+            + &prog.text.len().to_string()
+            + &format!("{:p}", Arc::as_ptr(&prog));
         if !self.compute.contains_key(&key) {
             let entries = prog
                 .bindings
