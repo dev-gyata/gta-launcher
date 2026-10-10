@@ -23,7 +23,10 @@ import '../sources/mirror_source.dart';
 import '../sources/source_selection.dart';
 import 'folder_browser.dart';
 import 'game_options_dialog.dart';
+import '../native/pg_runtime.dart';
+import '../services/native_game.dart' show nativeBuildDir;
 import 'game_page.dart';
+import 'native_game_page.dart';
 
 class LauncherPage extends StatefulWidget {
   const LauncherPage({
@@ -510,6 +513,28 @@ class _LauncherPageState extends State<LauncherPage> {
     }
   }
 
+  Future<void> _playNatively() async {
+    final mirror = _pickedPath!;
+    if (!File('${nativeBuildDir(mirror)}/game.wasm').existsSync()) {
+      setState(() => _error = 'This folder has no ${buildPath.substring(1)}/game.wasm.');
+      return;
+    }
+    final support = (await getApplicationSupportDirectory()).path;
+    if (!mounted) return;
+    _appendLog('Starting the native runtime from $mirror');
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => NativeGamePage(
+          mirror: mirror,
+          cacheDir: '$support/native/cache',
+          supportDir: '$support/native/game',
+          options: _gameOptions,
+          onLog: _appendLog,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openInApp(Uri url) async {
     url = _gameOptions.apply(url);
     final toBrowser = await Navigator.of(context).push(
@@ -868,6 +893,19 @@ class _LauncherPageState extends State<LauncherPage> {
                             onPressed: _busy || !_canStart ? null : _start,
                             icon: const Icon(Icons.play_arrow),
                             label: const Text('Start'),
+                          ),
+                        // The native runtime reads a mirror folder from disk, without the server (experimental; the
+                        // view exists on macOS so far).
+                        if (Platform.isMacOS && NativeRuntime.isBundled && !_running && !_starting)
+                          Tooltip(
+                            message: 'Runs the game outside a browser, with the native runtime. Experimental.',
+                            child: OutlinedButton.icon(
+                              onPressed: _busy || _sourceKind != SourceKind.local || _pickedPath == null
+                                  ? null
+                                  : _playNatively,
+                              icon: const Icon(Icons.memory),
+                              label: const Text('Play natively'),
+                            ),
                           ),
                       ],
                     ),

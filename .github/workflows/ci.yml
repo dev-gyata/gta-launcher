@@ -96,4 +96,10 @@ jobs:
         uses: ./.github/actions/cache-pub
 
       - run: flutter pub get
+
+      - name: Rust for the native game runtime
+        uses: ./.github/actions/rust-native
+        with:
+          target: aarch64-linux-android
+
       - run: flutter build apk --debug

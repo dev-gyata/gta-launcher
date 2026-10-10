@@ -5,6 +5,10 @@ All notable changes to the playgta5 Launcher. Each release on the [Releases page
 
 ## [Unreleased]
 
+### Added
+
+- Experimental **Play natively** on Apple Silicon Macs: runs the game outside a browser, from a mirror folder, with the launcher's own runtime (Wasmtime and wgpu) in a Metal view. Slower than Chrome for now; the first start compiles the game's code. The runtime is also built into the Android and iOS apps, where it has no game view yet.
+
 ## [1.4.3] - 2026-10-09
 
 ### Changed

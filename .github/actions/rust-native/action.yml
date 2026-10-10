@@ -1,0 +1,29 @@
+name: Rust for the native game runtime
+description: Installs the Rust target hook/build.dart compiles native/ for, and reuses its build between runs.
+inputs:
+  target:
+    description: Rust target triple (aarch64-apple-darwin, aarch64-apple-ios, aarch64-linux-android)
+    required: true
+runs:
+  using: composite
+  steps:
+    # rustup ships with the GitHub runner images; without cargo the hook builds the launcher without the runtime.
+    - shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+        rustup target add ${{ inputs.target }}
+        rustc --version
+    # The crate's dependencies (Wasmtime, wgpu) take most of the build: keyed on the lock file and the toolchain.
+    - id: rustc
+      shell: bash
+      run: echo "version=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: |
+          native/target/${{ inputs.target }}
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: pg-runtime-v1-${{ inputs.target }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('native/Cargo.lock') }}-${{ hashFiles('native/src/**', 'native/Cargo.toml') }}
+        restore-keys: |
+          pg-runtime-v1-${{ inputs.target }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('native/Cargo.lock') }}-

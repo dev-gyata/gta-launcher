@@ -144,10 +144,18 @@ jobs:
       - name: Verify native engine and Dart worker on macOS
         run: bash tool/release/verify_macos.sh
 
+      - name: Rust for the native game runtime
+        uses: ./.github/actions/rust-native
+        with:
+          target: aarch64-apple-darwin
+
       - name: Build macOS release
         env:
           FLUTTER_XCODE_ARCHS: arm64
         run: flutter build macos --release
+
+      - name: Check the native game runtime is in the app
+        run: test -f build/macos/Build/Products/Release/playgta5_launcher.app/Contents/Frameworks/pg_runtime.framework/pg_runtime
 
       - name: Verify packaged macOS app
         run: python3 tool/release/verify_macos.py --app "build/macos/Build/Products/Release/${{ env.APP_NAME }}.app"
@@ -272,9 +280,17 @@ jobs:
       - run: flutter --version
       - run: flutter pub get
 
+      - name: Rust for the native game runtime
+        uses: ./.github/actions/rust-native
+        with:
+          target: aarch64-linux-android
+
       # Signed with the debug key for now (sideloading); the torrent engine is desktop only and not built here.
       - name: Build Android release APK
         run: flutter build apk --release
+
+      - name: Check the native game runtime is in the APK
+        run: unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -q 'lib/arm64-v8a/libpg_runtime.so'
 
       - name: Package Android APK
         run: cp build/app/outputs/flutter-apk/app-release.apk playgta5-launcher-android.apk
@@ -307,10 +323,18 @@ jobs:
 
       # Unsigned: installing needs re-signing with the user's own Apple ID (AltStore, Sideloadly) until the project has a signing
       # certificate. The torrent engine is desktop only and not built here.
+      - name: Rust for the native game runtime
+        uses: ./.github/actions/rust-native
+        with:
+          target: aarch64-apple-ios
+
       - name: Build iOS release (unsigned)
         env:
           FLUTTER_XCODE_ARCHS: arm64
         run: flutter build ios --release --no-codesign
+
+      - name: Check the native game runtime is in the app
+        run: test -f build/ios/iphoneos/Runner.app/Frameworks/pg_runtime.framework/pg_runtime
 
       - name: Package unsigned IPA
         run: |

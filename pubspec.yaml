@@ -56,6 +56,9 @@ dependencies:
     path: packages/torrent_engine
   flutter_inappwebview: ^6.1.5
   window_manager: ^0.5.2
+  hooks: ^2.0.2
+  code_assets: ^1.2.1
+  ffi: ^2.2.0
 
 dev_dependencies:
   flutter_test:
