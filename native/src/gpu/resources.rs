@@ -91,10 +91,25 @@ pub struct Resources {
     mip_pipelines: HashMap<TextureFormat, RenderPipeline>,
     mip_sampler: Sampler,
 }
+thread_local! {
+    /// Objects (buffers and textures, by D3D object id) that commands recorded since the last submit read or write:
+    /// site/wgpu_worker.js usedInEncoder. An upload to one of them submits first (the recorded draws need the old
+    /// contents: D3D semantics); an upload to anything else does not interrupt the encoder. GPU thread only.
+    static USED_IN_ENCODER: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+}
+pub fn mark_used(id: u32) {
+    if id != 0 {
+        USED_IN_ENCODER.with(|u| u.borrow_mut().insert(id));
+    }
+}
+pub fn is_used(id: u32) -> bool {
+    USED_IN_ENCODER.with(|u| u.borrow().contains(&id))
+}
 pub fn flush(queue: &Queue, encoder: &mut Option<CommandEncoder>) {
     if let Some(e) = encoder.take() {
         queue.submit([e.finish()]);
     }
+    USED_IN_ENCODER.with(|u| u.borrow_mut().clear());
 }
 pub fn encoder<'a>(device: &Device, e: &'a mut Option<CommandEncoder>) -> &'a mut CommandEncoder {
     e.get_or_insert_with(|| device.create_command_encoder(&CommandEncoderDescriptor::default()))
@@ -341,7 +356,8 @@ impl Resources {
                         b.version += 1;
                     }
                     if b.bind & 4 == 0 || b.bind & !4 != 0 {
-                        if op != 47 {
+                        // not after a no-overwrite map (47): the game promises those bytes are unused
+                        if op != 47 && is_used(p[0]) {
                             flush(queue, e)
                         }
                         data.resize(n.div_ceil(4) * 4, 0);
@@ -353,7 +369,9 @@ impl Resources {
             }
             13 => {
                 if let Some(t) = self.textures.get_mut(&p[0]) {
-                    flush(queue, e);
+                    if is_used(p[0]) {
+                        flush(queue, e);
+                    }
                     let mut data = word_bytes(&p[12..]);
                     data.truncate(p[11] as usize);
                     let (mut w, mut h, depth) = (p[6], p[7], p[8]);

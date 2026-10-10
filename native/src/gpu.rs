@@ -233,8 +233,16 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
         // Only draws and commands that record nothing (state, object descriptions, the start of a query) leave the render
         // pass open. Everything else uses the encoder or the queue: uploads in particular must not land in a
         // submission that still holds earlier draws reading the old contents.
-        if !matches!(op, 0 | 2 | 14..=33 | 45) {
-            draws.end_pass();
+        let keeps_pass = match op {
+            0 | 2 | 14..=33 | 45 => true,
+            // An upload interrupts only when a recorded draw uses that object (resources::is_used): the constant
+            // buffers the game rewrites before almost every draw never do (they are copied into the uniform ring).
+            12 | 13 => !resources::is_used(p[0]),
+            47 => true,
+            _ => false,
+        };
+        if !keeps_pass {
+            draws.end_pass(&queue);
         }
         match op {
             0 | 2 => {}
@@ -362,7 +370,7 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
             device.poll(wgpu::PollType::Poll)?;
         }
     }
-    draws.end_pass();
+    draws.end_pass(&queue);
     presentation::flush(&queue, &mut encoder);
     device.poll(wgpu::PollType::wait_indefinitely())?;
     let validation = errors.load(Ordering::Relaxed);

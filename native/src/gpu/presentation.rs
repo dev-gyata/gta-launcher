@@ -1,13 +1,9 @@
 //! Offscreen back buffers survive surface loss; screenshots always read that target.
+pub use super::resources::flush;
 use super::{Resources, SURFACE, SURFACE_VERSION, SurfaceRequest};
 use anyhow::{Result, ensure};
 use std::{path::Path, sync::atomic::Ordering};
 use wgpu::*;
-pub fn flush(queue: &Queue, encoder: &mut Option<CommandEncoder>) {
-    if let Some(e) = encoder.take() {
-        queue.submit([e.finish()]);
-    }
-}
 pub fn encoder<'a>(device: &Device, e: &'a mut Option<CommandEncoder>) -> &'a mut CommandEncoder {
     e.get_or_insert_with(|| {
         device.create_command_encoder(&CommandEncoderDescriptor {

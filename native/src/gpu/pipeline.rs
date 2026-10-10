@@ -71,9 +71,26 @@ struct UniformRing {
     chunks: Vec<Buffer>,
     chunk: usize,
     offset: u64,
+    /// CPU copy of each chunk and the byte range written since the last upload. The per-draw constant copies go here
+    /// and reach the GPU with one write per chunk before the next submit (a queue write per draw allocated a staging
+    /// buffer each time: a third of the GPU thread; site/wgpu_worker.js mirrors its ring for the same reason).
+    mirror: Vec<Vec<u8>>,
+    dirty: Vec<(u64, u64)>,
 }
 impl UniformRing {
-    fn alloc(&mut self, d: &Device, q: &Queue, bytes: &[u8]) -> (Buffer, u32, usize) {
+    fn upload(&mut self, q: &Queue) {
+        for (i, range) in self.dirty.iter_mut().enumerate() {
+            if range.1 > range.0 {
+                q.write_buffer(
+                    &self.chunks[i],
+                    range.0,
+                    &self.mirror[i][range.0 as usize..range.1 as usize],
+                );
+                *range = (0, 0);
+            }
+        }
+    }
+    fn alloc(&mut self, d: &Device, _q: &Queue, bytes: &[u8]) -> (Buffer, u32, usize) {
         let size = (bytes.len() as u64).div_ceil(256) * 256;
         if self.offset + size > CHUNK {
             self.chunk += 1;
@@ -86,11 +103,20 @@ impl UniformRing {
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
+            self.mirror.push(vec![0; CHUNK as usize]);
+            self.dirty.push((0, 0));
         }
         let b = self.chunks[self.chunk].clone();
         let offset = self.offset;
         self.offset += size;
-        q.write_buffer(&b, offset, bytes);
+        self.mirror[self.chunk][offset as usize..offset as usize + bytes.len()]
+            .copy_from_slice(bytes);
+        let range = &mut self.dirty[self.chunk];
+        *range = if range.1 > range.0 {
+            (range.0.min(offset), range.1.max(offset + size))
+        } else {
+            (offset, offset + size)
+        };
         (b, offset as u32, self.chunk)
     }
 }
@@ -184,6 +210,8 @@ impl DrawEngine {
                 chunks: Vec::new(),
                 chunk: 0,
                 offset: 0,
+                mirror: Vec::new(),
+                dirty: Vec::new(),
             },
             zero: d.create_buffer(&BufferDescriptor {
                 label: Some("unbound buffer reads zero"),
@@ -206,8 +234,10 @@ impl DrawEngine {
     }
     /// Fresh chunks avoid overwriting uniforms still read by queued frames. Reclaim after the GPU completes.
     /// Ends the open render pass (dropping it records its end): before the encoder is used for anything else, or submitted.
-    pub fn end_pass(&mut self) {
+    /// Also uploads the constants of the draws recorded so far: every submit is preceded by this.
+    pub fn end_pass(&mut self, q: &Queue) {
         self.open = None;
+        self.ring.upload(q);
     }
     pub fn present(&mut self) {
         // PRESENT submitted all commands that read these ranges. Queue writes in
@@ -413,6 +443,9 @@ impl DrawEngine {
                         self.state.uav[stage][slot]
                     };
                     key.push(id as u64);
+                    if let Some(view) = r.views.get(&id) {
+                        super::resources::mark_used(view.res);
+                    }
                     let v = if b.kind == "texture" {
                         self.proxies.view(id, b, r, d, encoder, &mut self.open)
                     } else {
@@ -438,6 +471,9 @@ impl DrawEngine {
                     };
                     key.push(id as u64);
                     let view = r.views.get(&id);
+                    if let Some(v) = view {
+                        super::resources::mark_used(v.res);
+                    }
                     let buf = view.and_then(|v| r.buffers.get(&v.res));
                     let buffer = if counter {
                         view.and_then(|v| v.counter.clone())
@@ -897,6 +933,7 @@ impl DrawEngine {
         let mut vertex = Vec::new();
         for i in 0..pl.attrs.len() {
             let vb = self.state.vb[i];
+            super::resources::mark_used(vb[0]);
             let buf = r
                 .buffers
                 .get(&vb[0])
@@ -939,6 +976,7 @@ impl DrawEngine {
             }
             vertex.push((buf, off));
         }
+        super::resources::mark_used(self.state.ib[0]);
         let ib = r.buffers.get(&self.state.ib[0]).map(|b| b.gpu.clone());
         let ifmt = if self.state.ib[1] == 57 {
             IndexFormat::Uint16
@@ -1056,6 +1094,7 @@ impl DrawEngine {
             pass.begin_occlusion_query(slot);
         }
         if p[0] >= 4 {
+            super::resources::mark_used(p[1]);
             if let Some(args) = r.buffers.get(&p[1]).map(|b| &b.gpu) {
                 if p[0] == 4 {
                     pass.draw_indexed_indirect(args, p[2] as u64)
@@ -1082,6 +1121,7 @@ impl DrawEngine {
             .map(|t| t[0])
             .chain(std::iter::once(self.state.ds[0]))
         {
+            super::resources::mark_used(target);
             if let Some(t) = r.textures.get_mut(&target) {
                 t.generation += 1;
             }
