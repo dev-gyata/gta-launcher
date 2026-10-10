@@ -144,7 +144,8 @@ impl Presentation {
         self.request = SURFACE.lock().unwrap().clone();
         self.version = version;
         self.surface = match &self.request {
-            Some(SurfaceRequest::Window(w)) => Some(self.instance.create_surface(w.clone())?),
+            // made on the window's own thread by set_window
+            Some(SurfaceRequest::Window(_)) => super::WINDOW_SURFACE.lock().unwrap().take(),
             Some(SurfaceRequest::Native { handle, .. }) => {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {

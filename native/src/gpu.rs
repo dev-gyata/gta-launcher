@@ -34,7 +34,26 @@ enum SurfaceRequest {
         height: u32,
     },
 }
+/// One wgpu instance for the process: the window's surface is made with it on the main thread, the device on the GPU thread.
+pub(crate) fn instance() -> &'static wgpu::Instance {
+    static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(any(target_os = "macos", target_os = "ios")) {
+                wgpu::Backends::METAL
+            } else {
+                wgpu::Backends::VULKAN
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
+    })
+}
+/// The surface of the window given to set_window, until the GPU thread takes it.
+pub(crate) static WINDOW_SURFACE: Mutex<Option<wgpu::Surface<'static>>> = Mutex::new(None);
+/// Call on the thread that created the window (the main thread on Apple platforms): AppKit gives out the view, and
+/// lets a Metal layer be attached to it, on that thread only.
 pub fn set_window(window: Arc<winit::window::Window>) -> Result<()> {
+    *WINDOW_SURFACE.lock().unwrap() = Some(instance().create_surface(window.clone())?);
     *SURFACE.lock().unwrap() = Some(SurfaceRequest::Window(window));
     SURFACE_VERSION.fetch_add(1, Ordering::Release);
     Ok(())
@@ -105,14 +124,7 @@ pub fn start(r: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
 fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     rt.memory.ptr(ring, size as usize)?;
     let initialized = (|| -> Result<_> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: if cfg!(any(target_os = "macos", target_os = "ios")) {
-                wgpu::Backends::METAL
-            } else {
-                wgpu::Backends::VULKAN
-            },
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let instance = instance().clone();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
