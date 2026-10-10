@@ -91,6 +91,20 @@ impl Fs {
                 _ => return Err(std::io::Error::from_raw_os_error(libc::EACCES)),
             }
         }
+        // ".." cannot climb above the root (above), and nothing below the root may be a symbolic link: the host would
+        // follow one out of the game's writable tree. The game cannot create links (no symlink import); one that is there
+        // was put there from outside.
+        let mut walked = self.root.clone();
+        for c in result.strip_prefix(&self.root).unwrap_or(std::path::Path::new("")).components() {
+            walked.push(c);
+            match fs::symlink_metadata(&walked) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                Ok(_) => (),
+                Err(_) => break, // does not exist yet: nothing further to follow
+            }
+        }
         Ok(result)
     }
     fn insert(&mut self, file: File, path: PathBuf, flags: i32, min: i32) -> i32 {

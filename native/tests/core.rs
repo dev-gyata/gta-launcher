@@ -27,3 +27,20 @@ fn asm_consts_locale_url_reload_and_unknown() {
     assert_eq!(asm_const(7980768, &[], &mut bytes).unwrap(), 0);
     assert!(asm_const(1, &[], &mut bytes).is_err());
 }
+
+#[test]
+fn guest_paths_stay_inside_the_root() -> anyhow::Result<()> {
+    use pg_runtime::host::syscalls::Fs;
+    let root = std::env::temp_dir().join(format!("pg-fs-{}", std::process::id()));
+    let outside = std::env::temp_dir().join(format!("pg-fs-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside)?;
+    let fs = Fs::new(root.clone())?;
+    assert_eq!(fs.path(-100, "/../../etc/passwd")?, root.join("etc/passwd"));
+    assert_eq!(fs.path(-100, "tmp/../../x")?, root.join("x"));
+    std::os::unix::fs::symlink(&outside, root.join("tmp/link"))?;
+    let e = fs.path(-100, "/tmp/link/file").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
+    std::fs::remove_dir_all(root).ok();
+    std::fs::remove_dir_all(outside).ok();
+    Ok(())
+}
