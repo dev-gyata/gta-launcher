@@ -1,0 +1,150 @@
+//! Plain C API; callbacks can run on every runtime thread.
+use crate::engine::{RunConfig, Runtime};
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+type LogFn = unsafe extern "C" fn(*const c_char, *mut c_void);
+static CONTROL: Mutex<()> = Mutex::new(());
+static PENDING_LOGS: AtomicU64 = AtomicU64::new(0);
+static LOG: Mutex<Option<(LogFn, usize)>> = Mutex::new(None);
+static RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
+static STARTER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static STARTING: AtomicBool = AtomicBool::new(false);
+static START_ERROR: Mutex<String> = Mutex::new(String::new());
+static STATUS: Mutex<Option<CString>> = Mutex::new(None);
+pub fn emit(line: &str) {
+    eprintln!("{line}");
+    // Unregistration waits until every native callback invocation has returned.
+    let callback = LOG.lock().unwrap();
+    if let Some((f, user)) = *callback {
+        if let Ok(s) = CString::new(line) {
+            PENDING_LOGS.fetch_add(1, Ordering::AcqRel);
+            unsafe { f(s.into_raw(), user as *mut c_void) }
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_set_log_callback(callback: Option<LogFn>, user: *mut c_void) -> i32 {
+    *LOG.lock().unwrap() = callback.map(|f| (f, user as usize));
+    0
+}
+/// # Safety
+/// `json` must point to a valid NUL-terminated UTF-8 configuration string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_start(json: *const c_char) -> i32 {
+    let _control = CONTROL.lock().unwrap();
+    if json.is_null() {
+        return -1;
+    }
+    if STARTING.swap(true, Ordering::AcqRel) {
+        return -1;
+    }
+    if RUNTIME.lock().unwrap().is_some() {
+        STARTING.store(false, Ordering::Release);
+        return -1;
+    }
+    let parsed = (|| -> anyhow::Result<RunConfig> {
+        Ok(serde_json::from_str(
+            unsafe { CStr::from_ptr(json) }.to_str()?,
+        )?)
+    })();
+    let config = match parsed {
+        Ok(c) => c,
+        Err(e) => {
+            emit(&format!("[ffi] config: {e:#}"));
+            STARTING.store(false, Ordering::Release);
+            return -1;
+        }
+    };
+    START_ERROR.lock().unwrap().clear();
+    match std::thread::Builder::new()
+        .name("pg-compile".into())
+        .spawn(move || {
+            let run = (|| -> anyhow::Result<()> {
+                let r = Runtime::prepare(config)?;
+                r.launch()?;
+                *RUNTIME.lock().unwrap() = Some(r);
+                Ok(())
+            })();
+            if let Err(e) = run {
+                emit(&format!("[ffi] startup failed: {e:#}"));
+                *START_ERROR.lock().unwrap() = format!("{e:#}");
+            }
+            STARTING.store(false, Ordering::Release);
+        }) {
+        Ok(h) => {
+            *STARTER.lock().unwrap() = Some(h);
+            0
+        }
+        Err(e) => {
+            emit(&format!("[ffi] start thread: {e}"));
+            STARTING.store(false, Ordering::Release);
+            -1
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_stop() -> i32 {
+    let _control = CONTROL.lock().unwrap();
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return -1;
+    }
+    if let Some(h) = STARTER.lock().unwrap().take() {
+        let _ = h.join();
+    }
+    let r = RUNTIME.lock().unwrap().clone();
+    let result = match r {
+        Some(r) => match r.stop() {
+            Ok(()) => 0,
+            Err(e) => {
+                emit(&format!("[ffi] stop: {e:#}"));
+                -1
+            }
+        },
+        None => 0,
+    };
+    if result == 0 {
+        *RUNTIME.lock().unwrap() = None;
+    }
+    result
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_status() -> *const c_char {
+    let json = if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        let mut s = r.status.lock().unwrap().clone();
+        s.heap_mb = r.memory.0.data_size() as u64 / 1048576;
+        s.footprint_mb = crate::footprint_mb();
+        serde_json::to_string(&s).unwrap()
+    } else {
+        let err = START_ERROR.lock().unwrap().clone();
+        serde_json::json!({"state":if STARTING.load(Ordering::Acquire){"compiling"}else if !err.is_empty(){"crashed"}else{"stopped"},"fps":0,"heap_mb":0,"footprint_mb":crate::footprint_mb(),"crash":err}).to_string()
+    };
+    let mut status = STATUS.lock().unwrap();
+    *status = Some(CString::new(json).unwrap());
+    status.as_ref().unwrap().as_ptr()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_attach_surface(_handle: *mut c_void, _width: u32, _height: u32) -> i32 {
+    -1
+}
+
+/// Release a line delivered by pg_log_fn after the asynchronous consumer copied it.
+/// # Safety
+/// `line` must be a callback message from this library, released exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_free_log_line(line: *const c_char) {
+    if !line.is_null() {
+        drop(unsafe { CString::from_raw(line.cast_mut()) });
+        PENDING_LOGS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// After unregistration, wait for queued listener messages to be freed before closing it.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_pending_log_lines() -> u64 {
+    PENDING_LOGS.load(Ordering::Acquire)
+}
