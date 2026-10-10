@@ -77,6 +77,8 @@ struct Query {
     kind: u32,
     addr: u64,
     slots: Vec<u32>,
+    /// Cleared when the game destroys the query: results still on their way must not be written.
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 pub struct Resources {
     pub textures: HashMap<u32, Texture>,
@@ -146,8 +148,8 @@ pub fn flush(queue: &Queue, encoder: &mut Option<CommandEncoder>) {
     let events = PENDING_EVENTS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     if !events.is_empty() {
         queue.on_submitted_work_done(move || {
-            for (memory, addr, result, seq) in &events {
-                query_store(memory, *addr, *result, *seq);
+            for (alive, memory, addr, result, seq) in &events {
+                store_if_alive(alive, memory, *addr, *result, *seq);
             }
         });
     }
@@ -347,7 +349,10 @@ impl Resources {
                 self.views.remove(&p[0]);
                 self.layouts.remove(&p[0]);
                 self.states.remove(&p[0]);
-                self.queries.remove(&p[0]);
+                if let Some(q) = self.queries.remove(&p[0]) {
+                    // its result words belong to the game's query object, which is gone after this command
+                    q.alive.store(false, Ordering::Release);
+                }
             }
             11 => {
                 let size = u64::from(p[1]);
@@ -598,6 +603,7 @@ impl Resources {
                         kind: p[1],
                         addr: u64::from(p[2]) | (u64::from(p[3]) << 32),
                         slots: Vec::new(),
+                        alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     },
                 );
                 if self.query_set.is_none() {
@@ -1192,6 +1198,19 @@ impl Resources {
         let rows = ms.height.div_ceil(bh);
         let row_bytes = ms.width.div_ceil(bw) * bytes;
         let bpr = row_bytes.div_ceil(256) * 256;
+        // The destination is the game's staging memory, laid out by its own row and slice pitch: rows that are wider,
+        // or more rows than a slice holds, would be written over whatever follows it in the game's heap.
+        let (row_pitch, slice_pitch) = (p[11], p[12]);
+        if row_bytes > row_pitch
+            || (slice_pitch != 0 && u64::from(rows) * u64::from(row_pitch) > u64::from(slice_pitch))
+        {
+            crate::emit(&format!(
+                "[gpu] readback refused: {:?} {}x{} needs {rows} rows of {row_bytes} bytes, the game's staging memory has rows of {row_pitch} in slices of {slice_pitch}",
+                t.format, ms.width, ms.height
+            ));
+            readback_done(memory, flag);
+            return Ok(());
+        }
         let rb = read_buffer(
             device,
             u64::from(bpr) * u64::from(rows) * u64::from(ms.depth_or_array_layers),
@@ -1274,6 +1293,7 @@ impl Resources {
             match (&self.query_set, slots.is_empty()) {
                 (Some(set), false) => PENDING_RESOLVES.with(|l| {
                     l.borrow_mut().push(PendingResolve {
+                        alive: q.alive.clone(),
                         memory: memory.clone(),
                         device: device.clone(),
                         set: set.clone(),
@@ -1294,12 +1314,16 @@ impl Resources {
             } else {
                 1
             };
-            PENDING_EVENTS.with(|l| l.borrow_mut().push((memory.clone(), addr, result, seq)));
+            PENDING_EVENTS.with(|l| {
+                l.borrow_mut()
+                    .push((q.alive.clone(), memory.clone(), addr, result, seq))
+            });
         }
         Ok(())
     }
 }
 struct PendingResolve {
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     memory: Memory,
     device: Device,
     set: wgpu::QuerySet,
@@ -1311,7 +1335,7 @@ struct PendingResolve {
 }
 thread_local! {
     static PENDING_RESOLVES: std::cell::RefCell<Vec<PendingResolve>> = const { std::cell::RefCell::new(Vec::new()) };
-    static PENDING_EVENTS: std::cell::RefCell<Vec<(Memory, u64, u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_EVENTS: std::cell::RefCell<Vec<(std::sync::Arc<std::sync::atomic::AtomicBool>, Memory, u64, u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Set by a submit that resolved queries: every slot handed out before it is resolved, so the slots start over.
     static QUERY_SLOTS_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1365,7 +1389,13 @@ fn map_resolves(layout: Vec<(PendingResolve, u64)>, map: wgpu::Buffer) {
                     .chunks_exact(8)
                     .any(|b| b != [0; 8])
             });
-            query_store(&r.memory, r.addr, if visible { 65536 } else { 0 }, r.seq);
+            store_if_alive(
+                &r.alive,
+                &r.memory,
+                r.addr,
+                if visible { 65536 } else { 0 },
+                r.seq,
+            );
         }
         drop(data);
         mapped.unmap();
@@ -1446,6 +1476,27 @@ pub fn compare(n: u32) -> CompareFunction {
 }
 const MIP_SHADER: &str = "@group(0) @binding(0) var src: texture_2d<f32>; @group(0) @binding(1) var smp: sampler; @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {var p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));return vec4f(p[i],0,1);} @fragment fn fs(@builtin(position) pos:vec4f)->@location(0) vec4f {let dst=max(vec2f(1.0),floor(vec2f(textureDimensions(src,0))*0.5));return textureSampleLevel(src,smp,pos.xy/dst,0.0);}";
 
+/// A result that arrives after the game destroyed its query is dropped: the words it would be written to are free
+/// (or already someone else's) memory in the game's heap.
+fn store_if_alive(
+    alive: &std::sync::atomic::AtomicBool,
+    memory: &Memory,
+    addr: u64,
+    result: u64,
+    seq: u32,
+) {
+    if alive.load(Ordering::Acquire) {
+        query_store(memory, addr, result, seq);
+    } else {
+        static LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LATE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            crate::emit(&format!(
+                "[gpu] {n} query results dropped: the query was destroyed before its result arrived"
+            ));
+        }
+    }
+}
 fn query_store(memory: &Memory, addr: u64, result: u64, seq: u32) {
     let store = || -> Result<()> {
         memory.put64(addr + 8, result)?;

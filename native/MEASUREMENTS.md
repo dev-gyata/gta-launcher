@@ -175,5 +175,8 @@ The picture with decoded textures was checked by eye and is correct.
 Known problem: one run of six with `PG_BCDECODE=1` stopped while loading with `wasm trap: out of bounds memory access`
 inside the game's `malloc` (called from `CreateTexture2D` on the resource placement thread): heap metadata was
 overwritten. It did not happen again in five more runs (four with decoding, one of them in the low-memory profile) or in
-any run without decoding; the cause is not found. Readbacks of decoded textures are now refused (their rows would not
+any run without decoding; the cause is not found. Two ways the host could write into freed or too-small game memory are
+now closed and logged if they occur (a query result arriving after the game destroyed the query; a readback whose rows
+do not fit the row and slice pitch of the game's staging memory); neither fired in four further runs, so neither is
+confirmed as the cause. Readbacks of decoded textures are now refused (their rows would not
 fit the game's block-sized staging memory), but that path was not what ran before the crash.
