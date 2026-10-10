@@ -1171,6 +1171,14 @@ impl Resources {
             readback_done(memory, flag);
             return Ok(());
         }
+        // A texture decoded on upload holds texels, the game's staging memory is sized for BC blocks: its rows would
+        // run past the end of that memory (4 times as many, and wider). There is nothing valid to hand back.
+        if t.decode.is_some() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::emit("[gpu] readback of a decoded BC texture skipped"));
+            readback_done(memory, flag);
+            return Ok(());
+        }
         let mip = p[1] % t.mips;
         let mut ms = t.mip_size(mip);
         if p[2] != 0 {

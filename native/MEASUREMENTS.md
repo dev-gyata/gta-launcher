@@ -159,3 +159,21 @@ Checked: the window on macOS (`PG_WINDOW=1`) and keyboard input (holding W walks
 `CC_aarch64_linux_android`). Not checked: mouse, resize, forced BC decoding (`PG_BCDECODE=1`), anything on a phone.
 Known wrong: the minimap does not draw; 750 start-up validation errors (a depth-stencil view format, one render-target
 format).
+
+### Memory by profile, and BC decoding (same Mac, 1280x720, Sandbox Mode, 60 fps cap)
+
+| Settings | BC textures | Frame rate | Draws a frame | Footprint in the world |
+| --- | --- | --- | --- | --- |
+| Full | GPU BC formats | 50-57 fps | 2,200-2,800 | 3.2-3.7 GB |
+| Full | decoded on upload (`PG_BCDECODE=1`) | 50-62 fps | 2,300-2,800 | 7.5 GB |
+| Low-memory profile (`PG_LOW=1`) | GPU BC formats | 63 fps (cap) | about 1,200 | 2.7 GB |
+| Low-memory profile | decoded on upload | 59 fps | 1,550-1,750 | 3.4 GB |
+
+The footprint is the process figure iOS enforces its limit on (it includes the touched part of the 3 GB wasm heap).
+The picture with decoded textures was checked by eye and is correct.
+
+Known problem: one run of six with `PG_BCDECODE=1` stopped while loading with `wasm trap: out of bounds memory access`
+inside the game's `malloc` (called from `CreateTexture2D` on the resource placement thread): heap metadata was
+overwritten. It did not happen again in five more runs (four with decoding, one of them in the low-memory profile) or in
+any run without decoding; the cause is not found. Readbacks of decoded textures are now refused (their rows would not
+fit the game's block-sized staging memory), but that path was not what ran before the crash.
