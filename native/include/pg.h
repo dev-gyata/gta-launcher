@@ -21,6 +21,8 @@ const char *pg_status(void);
  * Caller keeps it alive until pg_stop finishes. */
 int32_t pg_attach_surface(void *native_handle, uint32_t w, uint32_t h);
 void pg_set_suspended(bool suspended);
+/* The surface is going away: returns once the runtime no longer presents to it. */
+void pg_detach_surface(void);
 /* Input of the game view. They return -1 until the game has published its input block.
  * code: DOM KeyboardEvent.code ("KeyW", "ShiftLeft"); text: the UTF-16 unit the press typed, or 0. */
 int32_t pg_key(const char *code, bool pressed, uint32_t text);
@@ -31,6 +33,8 @@ int32_t pg_mouse_move(double x, double y, bool relative);
 int32_t pg_mouse_wheel(double notches);
 int32_t pg_set_pointer_locked(bool locked);
 int32_t pg_set_focus(bool focused);
+/* The start-mode choice after the start: 1 Story Mode, 2 Sandbox Mode, 3 Sandbox Mode on env_test. */
+int32_t pg_set_start_mode(uint32_t mode);
 #ifdef __cplusplus
 }
 #endif

@@ -35,6 +35,9 @@ external Pointer<Utf8> _status();
 @Native<Int32 Function(Pointer<Void>, Uint32, Uint32)>(symbol: 'pg_attach_surface')
 external int _attachSurface(Pointer<Void> handle, int width, int height);
 
+@Native<Void Function()>(symbol: 'pg_detach_surface')
+external void _detachSurface();
+
 @Native<Void Function(Bool)>(symbol: 'pg_set_suspended')
 external void _setSuspended(bool suspended);
 
@@ -52,6 +55,9 @@ external int _mouseWheel(double notches);
 
 @Native<Int32 Function(Bool)>(symbol: 'pg_set_pointer_locked')
 external int _setPointerLocked(bool locked);
+
+@Native<Int32 Function(Uint32)>(symbol: 'pg_set_start_mode')
+external int _setStartMode(int mode);
 
 @Native<Int32 Function(Bool)>(symbol: 'pg_set_focus')
 external int _setFocus(bool focused);
@@ -189,6 +195,9 @@ class NativeRuntime {
   bool attachSurface(int handle, int width, int height) =>
       _attachSurface(Pointer.fromAddress(handle), width, height) == 0;
 
+  /// The surface is going away: returns once the game no longer presents to it.
+  void detachSurface() => _detachSurface();
+
   /// The app went to the background (true) or came back: the game stops presenting and loses focus.
   void setSuspended(bool suspended) => _setSuspended(suspended);
 
@@ -210,4 +219,8 @@ class NativeRuntime {
   void setPointerLocked(bool locked) => _setPointerLocked(locked);
 
   void setFocus(bool focused) => _setFocus(focused);
+
+  /// The start-mode choice after the start: 1 Story Mode, 2 Sandbox Mode, 3 Sandbox Mode on the env_test level.
+  /// The game waits for it part-way through loading when it was started with mode 0.
+  void setStartMode(int mode) => _setStartMode(mode);
 }

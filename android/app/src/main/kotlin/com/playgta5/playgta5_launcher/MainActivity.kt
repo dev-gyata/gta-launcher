@@ -29,6 +29,10 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "playgta5/native_game_view",
+            NativeGameView.Factory(flutterEngine.dartExecutor.binaryMessenger),
+        )
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, ServerService.CHANNEL)
         // The notification's Stop button reaches the launcher's Dart code through this channel.
         ServerService.onStop = { runOnUiThread { channel.invokeMethod("stopRequested", null) } }

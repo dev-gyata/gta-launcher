@@ -133,7 +133,24 @@ impl Runtime {
             c.target("pulley64")?;
         }
         let engine = Engine::new(&c)?;
-        let wasm = std::fs::read(config.build_dir.join("game.wasm"))?;
+        // A source that is a server, not a folder: the engine is fetched once into the build folder (its hash is
+        // checked below like any other copy).
+        let module_path = config.build_dir.join("game.wasm");
+        if !module_path.exists()
+            && let Some(url) = &config.data.url
+        {
+            crate::emit("[runtime] fetching game.wasm from the mirror server");
+            let bytes = crate::io::http::get(&format!(
+                "{}/b/8b0b5899ed/game.wasm",
+                url.trim_end_matches('/')
+            ))?;
+            std::fs::create_dir_all(&config.build_dir)?;
+            let temp = config.build_dir.join("game.wasm.tmp");
+            std::fs::write(&temp, bytes)?;
+            std::fs::rename(temp, &module_path)?;
+        }
+        let wasm = std::fs::read(&module_path)
+            .with_context(|| format!("reading {}", module_path.display()))?;
         let digest = format!("{:x}", Sha256::digest(&wasm));
         ensure!(
             digest == GAME_WASM_SHA256 || config.allow_unknown_module,

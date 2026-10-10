@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter/gestures.dart';
@@ -17,15 +18,19 @@ import '../services/native_game.dart';
 class NativeGamePage extends StatefulWidget {
   const NativeGamePage({
     super.key,
-    required this.mirror,
+    this.mirror,
+    this.serverUrl,
     required this.cacheDir,
     required this.supportDir,
     required this.options,
     required this.onLog,
   });
 
-  /// The mirror folder (with `data/` and `b/<build>/game.wasm`).
-  final String mirror;
+  /// The mirror folder (with `data/` and `b/<build>/game.wasm`), read from disk.
+  final String? mirror;
+
+  /// Or the launcher's running server (any source): the engine is fetched from it once, the data as it is read.
+  final String? serverUrl;
   final String cacheDir;
   final String supportDir;
   final GameOptions options;
@@ -55,11 +60,21 @@ class _NativeGamePageState extends State<NativeGamePage> {
   bool _locked = false;
   int _buttons = 0;
 
+  /// The start-mode choice (site/homepage.html's Story Mode / Sandbox Mode buttons): 0 until it is made. The game
+  /// waits for it part-way through loading; nothing in the game's own picture asks for it.
+  late int _startMode = nativeStartMode(widget.options);
+  bool _pickingMap = false;
+
   @override
   void initState() {
     super.initState();
     _logs = _runtime.logs.listen(widget.onLog);
     _channel.setMethodCallHandler(_onNative);
+    if (Platform.isAndroid || Platform.isIOS) {
+      // as the in-app browser page does: the whole screen, in landscape
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+    }
     _poll = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_started || _stopping || !mounted) return;
       final status = _runtime.status();
@@ -86,6 +101,24 @@ class _NativeGamePageState extends State<NativeGamePage> {
         if (width < 16 || height < 16) break; // not laid out yet
         _pixels = Size(width.toDouble(), height.toDouble());
         if (_started && _layer != 0) _runtime.attachSurface(_layer, width, height);
+      case 'surface':
+        // Android: the surface exists (again) or changed size
+        _layer = args['handle'] as int;
+        final width = args['width'] as int, height = args['height'] as int;
+        _pixels = Size(width.toDouble(), height.toDouble());
+        if (_started) {
+          _runtime.attachSurface(_layer, width, height);
+          _runtime.setSuspended(false);
+        } else {
+          _start(width, height);
+        }
+      case 'surfaceLost':
+        // Android is about to release the window: the runtime must be off it first
+        _layer = 0;
+        if (_started) {
+          _runtime.setSuspended(true);
+          await Isolate.run(() => NativeRuntime.instance.detachSurface());
+        }
       case 'motion':
         if (_locked) {
           _runtime.mouseMove((args['dx'] as num).toDouble(), (args['dy'] as num).toDouble(), relative: true);
@@ -111,9 +144,15 @@ class _NativeGamePageState extends State<NativeGamePage> {
       height = (_view.height * ratio).round();
     }
     _pixels = Size(width.toDouble(), height.toDouble());
+    _start(width, height);
+  }
+
+  void _start(int width, int height) {
+    final mirror = widget.mirror;
     final config = NativeConfig(
-      buildDir: nativeBuildDir(widget.mirror),
-      dataDir: '${widget.mirror}/data',
+      buildDir: mirror != null ? nativeBuildDir(mirror) : '${widget.cacheDir}/build',
+      dataDir: mirror != null ? '$mirror/data' : null,
+      dataUrl: mirror != null ? null : widget.serverUrl,
       cacheDir: widget.cacheDir,
       supportDir: widget.supportDir,
       args: nativeEngineArgs(widget.options, width: width, height: height),
@@ -124,7 +163,7 @@ class _NativeGamePageState extends State<NativeGamePage> {
       setState(() => _error = 'The native runtime did not start (see the log).');
       return;
     }
-    _runtime.attachSurface(_layer, width, height);
+    if (_layer != 0) _runtime.attachSurface(_layer, width, height);
     setState(() => _started = true);
     _focus.requestFocus();
   }
@@ -140,6 +179,24 @@ class _NativeGamePageState extends State<NativeGamePage> {
     if (!_started) return KeyEventResult.ignored;
     final code = domKeyCode(event.physicalKey);
     if (code == null) return KeyEventResult.ignored;
+    if (_startMode == 0) {
+      // the start menu's keys, as on the game page: Enter, Space then 5 or 6, Backspace
+      if (event is KeyDownEvent) {
+        switch (code) {
+          case 'Enter' || 'NumpadEnter' when !_pickingMap:
+            _chooseStart(1);
+          case 'Space' when !_pickingMap:
+            setState(() => _pickingMap = true);
+          case 'Digit5' || 'Numpad5' when _pickingMap:
+            _chooseStart(2);
+          case 'Digit6' || 'Numpad6' when _pickingMap:
+            _chooseStart(3);
+          case 'Backspace' when _pickingMap:
+            setState(() => _pickingMap = false);
+        }
+      }
+      return KeyEventResult.handled;
+    }
     if (event is KeyDownEvent) {
       if (code == 'Escape') _setLocked(false); // as in the browser: Esc gives the pointer back
       final typed = event.character;
@@ -148,6 +205,40 @@ class _NativeGamePageState extends State<NativeGamePage> {
       _runtime.key(code, pressed: false);
     }
     return KeyEventResult.handled; // repeats too: the game reads held keys itself
+  }
+
+  void _chooseStart(int mode) {
+    _runtime.setStartMode(mode);
+    widget.onLog('Native runtime: start mode ${const {1: 'story', 2: 'sandbox', 3: 'sandbox on env_test'}[mode]}');
+    setState(() {
+      _startMode = mode;
+      _pickingMap = false;
+    });
+    _focus.requestFocus();
+  }
+
+  Widget _startMenu() {
+    Widget button(String text, String key, VoidCallback onPressed) => Padding(
+      padding: const EdgeInsets.only(left: 8),
+      child: FilledButton.tonal(onPressed: onPressed, child: Text('$text  [$key]')),
+    );
+    return Positioned(
+      right: 24,
+      bottom: 24,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: _pickingMap
+            ? [
+                button('Back', 'Backspace', () => setState(() => _pickingMap = false)),
+                button('GTA V Map', '5', () => _chooseStart(2)),
+                button('GTA VI Map', '6', () => _chooseStart(3)),
+              ]
+            : [
+                button('Sandbox Mode', 'Space', () => setState(() => _pickingMap = true)),
+                button('Story Mode', 'Enter', () => _chooseStart(1)),
+              ],
+      ),
+    );
   }
 
   void _onButtons(PointerEvent event) {
@@ -179,6 +270,10 @@ class _NativeGamePageState extends State<NativeGamePage> {
     setState(() => _stopping = true);
     _setLocked(false);
     if (_started) {
+      if (Platform.isAndroid || Platform.isIOS) {
+        // The game's threads cannot be stopped on phones and tablets: leaving the game closes the launcher.
+        exit(0);
+      }
       // joining the game's threads takes a few seconds: not on the UI thread
       await Isolate.run(() => NativeRuntime.instance.stop());
     }
@@ -196,6 +291,8 @@ class _NativeGamePageState extends State<NativeGamePage> {
         ? 'Starting…'
         : status.state == 'compiling'
         ? 'Compiling the game code (first start only)…'
+        : _startMode == 0
+        ? 'Choose Story Mode or Sandbox Mode to continue (bottom right)'
         : '${status.fps.round()} FPS · ${status.footprintMb} MB';
     return PopScope(
       canPop: false,
@@ -219,7 +316,8 @@ class _NativeGamePageState extends State<NativeGamePage> {
                     ),
                     const SizedBox(width: 8),
                     Expanded(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                    const Text('Native (experimental) · click the game to capture the mouse, Esc releases it'),
+                    if (!Platform.isAndroid)
+                      const Text('Native (experimental) · click the game to capture the mouse, Esc releases it'),
                     const SizedBox(width: 12),
                   ],
                 ),
@@ -232,7 +330,11 @@ class _NativeGamePageState extends State<NativeGamePage> {
                   return Stack(
                     fit: StackFit.expand,
                     children: [
-                      AppKitView(viewType: 'playgta5/native_game_view', onPlatformViewCreated: _onViewCreated),
+                      if (Platform.isAndroid)
+                        // the surface arrives by itself ("surface"), when Android has made it
+                        const AndroidView(viewType: 'playgta5/native_game_view')
+                      else
+                        AppKitView(viewType: 'playgta5/native_game_view', onPlatformViewCreated: _onViewCreated),
                       Focus(
                         focusNode: _focus,
                         autofocus: true,
@@ -245,7 +347,7 @@ class _NativeGamePageState extends State<NativeGamePage> {
                           behavior: HitTestBehavior.opaque,
                           onPointerDown: (e) {
                             _focus.requestFocus();
-                            _setLocked(true);
+                            if (_startMode != 0) _setLocked(true); // not while the start menu's buttons are there
                             _onButtons(e);
                           },
                           onPointerUp: _onButtons,
@@ -262,6 +364,7 @@ class _NativeGamePageState extends State<NativeGamePage> {
                           child: const SizedBox.expand(),
                         ),
                       ),
+                      if (_started && _startMode == 0 && _error == null) _startMenu(),
                     ],
                   );
                 },

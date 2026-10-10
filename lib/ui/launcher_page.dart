@@ -514,18 +514,21 @@ class _LauncherPageState extends State<LauncherPage> {
   }
 
   Future<void> _playNatively() async {
-    final mirror = _pickedPath!;
-    if (!File('${nativeBuildDir(mirror)}/game.wasm').existsSync()) {
+    // the server's own address: the runtime fetches the engine and reads the data from it
+    final server = _running ? _server?.url : null;
+    final mirror = server == null ? _pickedPath : null;
+    if (mirror != null && !File('${nativeBuildDir(mirror)}/game.wasm').existsSync()) {
       setState(() => _error = 'This folder has no ${buildPath.substring(1)}/game.wasm.');
       return;
     }
     final support = (await getApplicationSupportDirectory()).path;
     if (!mounted) return;
-    _appendLog('Starting the native runtime from $mirror');
+    _appendLog('Starting the native runtime from ${server ?? mirror}');
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => NativeGamePage(
           mirror: mirror,
+          serverUrl: server?.replace(path: '', query: '').toString().replaceFirst(RegExp(r'[/?]+$'), ''),
           cacheDir: '$support/native/cache',
           supportDir: '$support/native/game',
           options: _gameOptions,
@@ -894,13 +897,13 @@ class _LauncherPageState extends State<LauncherPage> {
                             icon: const Icon(Icons.play_arrow),
                             label: const Text('Start'),
                           ),
-                        // The native runtime reads a mirror folder from disk, without the server (experimental; the
-                        // view exists on macOS so far).
-                        if (Platform.isMacOS && NativeRuntime.isBundled && !_running && !_starting)
+                        // The native runtime (experimental; game views exist on macOS and Android): from the running
+                        // server whatever the source is, or straight from a mirror folder without starting it.
+                        if ((Platform.isMacOS || Platform.isAndroid) && NativeRuntime.isBundled && !_starting)
                           Tooltip(
                             message: 'Runs the game outside a browser, with the native runtime. Experimental.',
                             child: OutlinedButton.icon(
-                              onPressed: _busy || _sourceKind != SourceKind.local || _pickedPath == null
+                              onPressed: _busy || (!_running && (_sourceKind != SourceKind.local || _pickedPath == null))
                                   ? null
                                   : _playNatively,
                               icon: const Icon(Icons.memory),

@@ -52,6 +52,7 @@ pub unsafe extern "C" fn pg_start(json: *const c_char) -> i32 {
             unsafe { CStr::from_ptr(json) }.to_str()?,
         )?)
     })();
+    START_MODE_CHOICE.store(0, Ordering::Release); // a new run: no choice yet
     let config = match parsed {
         Ok(c) => c,
         Err(e) => {
@@ -243,4 +244,67 @@ pub extern "C" fn pg_set_pointer_locked(locked: bool) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_set_focus(focused: bool) -> i32 {
     with_input(|i, m, b| i.focus(m, b, focused))
+}
+
+/// The surface is going away (Android destroys it when the app leaves the screen): the game stops presenting to it.
+/// Returns once the GPU thread can no longer be inside a present to that surface.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_detach_surface() {
+    crate::gpu::detach_surface();
+    // The GPU thread takes the new (empty) surface request at its next present; presents are a frame apart.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+/// Android: the `ANativeWindow*` of a `android.view.Surface`, for pg_attach_surface (JNI has to make it; the
+/// launcher's NativeGameView calls this). Release it with [Java_..._releaseWindow] after pg_detach_surface.
+#[cfg(target_os = "android")]
+mod android {
+    use std::ffi::c_void;
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn ANativeWindow_fromSurface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
+        fn ANativeWindow_release(window: *mut c_void);
+    }
+    /// # Safety
+    /// Called by the JVM with a valid environment and Surface.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_playgta5_playgta5_1launcher_NativeGameView_windowOf(
+        env: *mut c_void,
+        _class: *mut c_void,
+        surface: *mut c_void,
+    ) -> i64 {
+        unsafe { ANativeWindow_fromSurface(env, surface) as i64 }
+    }
+    /// # Safety
+    /// `window` came from windowOf and is not used by the runtime any more.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_playgta5_playgta5_1launcher_NativeGameView_releaseWindow(
+        _env: *mut c_void,
+        _class: *mut c_void,
+        window: i64,
+    ) {
+        if window != 0 {
+            unsafe { ANativeWindow_release(window as *mut c_void) }
+        }
+    }
+}
+
+/// The start-mode choice made after the game started (the page's Story Mode / Sandbox Mode buttons): 1 Story Mode,
+/// 2 Sandbox Mode, 3 Sandbox Mode on env_test. The engine waits for it part-way through loading when the run
+/// configuration left it at 0; it can change until the engine takes it.
+pub static START_MODE_CHOICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_set_start_mode(mode: u32) -> i32 {
+    if !(1..=3).contains(&mode) {
+        return -1;
+    }
+    // kept for an input block the game has not published yet
+    START_MODE_CHOICE.store(mode, Ordering::Release);
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        let block = r.input_block.load(Ordering::Acquire);
+        if block != 0 {
+            let _ = r.memory.store(block + 440, mode);
+        }
+    }
+    0
 }

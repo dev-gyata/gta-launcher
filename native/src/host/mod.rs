@@ -255,7 +255,14 @@ pub fn dispatch(c: &mut Caller<'_, Host>, name: &str, args: &[Val]) -> Result<f6
             };
             let (width, height) =
                 crate::gpu::surface_size().unwrap_or((get("-width=", 1280), get("-height=", 720)));
-            crate::input::publish(&m, u(0), width, height, r.config.start_mode)?;
+            // a choice made in the launcher before this point wins over the configured mode
+            let chosen = crate::ffi::START_MODE_CHOICE.load(Ordering::Acquire);
+            let mode = if chosen != 0 {
+                chosen
+            } else {
+                r.config.start_mode
+            };
+            crate::input::publish(&m, u(0), width, height, mode)?;
             if crate::gpu::is_suspended() {
                 m.store(u(0) + 280, 0)?;
             }
