@@ -122,3 +122,23 @@ The source, lockfile, tests and documentation remain uncommitted on
 uncommitted as requested. Intended small commit topics, when Git is writable,
 are the protocol/host core, Wasmtime/pthread/C ABI integration, and verified boot
 fixes plus measurements; each must include the requested Codex co-author footer.
+
+
+## Piece 2 (GPU renderer) — 2026-10-10
+
+Apple M4 Pro, 1280x720, Sandbox Mode on the GTA V map (a random spot each run, so scenes differ), full settings.
+
+| | Native (`pg-run`, wgpu 30 on Metal) | Chrome (browser path, same mirror) |
+| --- | --- | --- |
+| In the world, 60 fps cap | 26-35 fps (about 2,000-2,800 draws a frame) | 62 fps (at the cap) |
+| In the world, uncapped | not measured (below the cap anyway) | 87-123 fps, about 95 on average |
+| Validation errors | 750, all during start-up | not measured in this run |
+| Memory footprint in the world | 3.2 GB | not measured |
+
+Native is about 3 times slower than Chrome here. The renderer is a first, loose port: what was fixed so far (a render
+pass per draw, a submit per upload, a queue write per draw) took it from 1.4 to about 30 fps; the rest has not been
+compared line by line with `site/wgpu_worker.js` yet (texture views and bind groups are rebuilt per draw, query results
+are resolved and submitted per query, shader pipelines pending).
+
+Window: works on macOS (`PG_WINDOW=1`); keyboard checked (holding W walks the player). Mouse, resize, forced BC decoding
+(`PG_BCDECODE=1`) and the iOS/Android builds are not checked. The minimap does not draw.
