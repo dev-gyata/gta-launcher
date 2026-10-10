@@ -111,7 +111,13 @@ pub struct DrawEngine {
     cmp_sampler: Sampler,
     dummy: HashMap<String, TextureView>,
     proxies: super::proxies::Proxies,
+    /// The render pass draws are recorded into, kept open while the targets stay the same (site/wgpu_worker.js keeps
+    /// its pass the same way). A pass per draw loads and stores every attachment each time: on a tile-based GPU that
+    /// was ~3,000 full-target round trips a frame. Anything else that uses the encoder ends it first (end_pass).
+    open: Option<(wgpu::RenderPass<'static>, PassKey)>,
 }
+/// Render targets, depth-stencil target (with its read-only flags) and whether the occlusion query set existed.
+type PassKey = ([[u32; 4]; 8], [u32; 5], bool);
 fn entry(b: &Binding, stage: usize) -> BindGroupLayoutEntry {
     let ty = match b.kind.as_str() {
         "uniform" => BindingType::Buffer {
@@ -194,10 +200,15 @@ impl DrawEngine {
                 ..Default::default()
             }),
             dummy: HashMap::new(),
+            open: None,
             proxies: super::proxies::Proxies::new(),
         })
     }
     /// Fresh chunks avoid overwriting uniforms still read by queued frames. Reclaim after the GPU completes.
+    /// Ends the open render pass (dropping it records its end): before the encoder is used for anything else, or submitted.
+    pub fn end_pass(&mut self) {
+        self.open = None;
+    }
     pub fn present(&mut self) {
         // PRESENT submitted all commands that read these ranges. Queue writes in
         // the next frame execute after that submission, so the ranges can be reused.
@@ -403,7 +414,7 @@ impl DrawEngine {
                     };
                     key.push(id as u64);
                     let v = if b.kind == "texture" {
-                        self.proxies.view(id, b, r, d, encoder)
+                        self.proxies.view(id, b, r, d, encoder, &mut self.open)
                     } else {
                         Some(r.views.get(&id)?.view.clone()?)
                     }
@@ -668,14 +679,14 @@ impl DrawEngine {
                         });
                         let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
                             label: None,
-                            bind_group_layouts: &[&bgls[0], &bgls[1]],
-                            push_constant_ranges: &[],
+                            bind_group_layouts: &[Some(&bgls[0]), Some(&bgls[1])],
+                            immediate_size: 0,
                         });
                         let alpha = blend.as_ref().is_some_and(|w| w[0] != 0);
                         let (vt, pt) = shaders::variants(
                             &v,
                             pixel.as_ref(),
-                            d.limits().max_inter_stage_shader_components / 4,
+                            d.limits().max_inter_stage_shader_variables,
                             alpha && samples == 1,
                         );
                         let vm = d.create_shader_module(ShaderModuleDescriptor {
@@ -741,15 +752,15 @@ impl DrawEngine {
                         let depth_stencil = ds_format.map(|format| {
                             let mut st = DepthStencilState {
                                 format,
-                                depth_write_enabled: false,
-                                depth_compare: CompareFunction::Always,
+                                depth_write_enabled: Some(false),
+                                depth_compare: Some(CompareFunction::Always),
                                 stencil: StencilState::default(),
                                 bias: DepthBiasState::default(),
                             };
                             if let Some(w) = &ds {
                                 if w[0] != 0 {
-                                    st.depth_write_enabled = w[1] == 1 && !ro_depth;
-                                    st.depth_compare = state::compare(w[2]);
+                                    st.depth_write_enabled = Some(w[1] == 1 && !ro_depth);
+                                    st.depth_compare = Some(state::compare(w[2]));
                                 }
                                 if formats::has_stencil(format) && w[3] != 0 {
                                     st.stencil = StencilState {
@@ -819,7 +830,7 @@ impl DrawEngine {
                             vertex: VertexState {
                                 module: &vm,
                                 entry_point: Some("main"),
-                                buffers: &buffers,
+                                buffers: &buffers.iter().cloned().map(Some).collect::<Vec<_>>(),
                                 compilation_options: Default::default(),
                             },
                             fragment: pm.as_ref().map(|pm| FragmentState {
@@ -835,7 +846,7 @@ impl DrawEngine {
                                 alpha_to_coverage_enabled: alpha && samples > 1,
                                 ..Default::default()
                             },
-                            multiview: None,
+                            multiview_mask: None,
                             cache: None,
                         });
                         *result2.lock().unwrap() = Some(Some(Compiled {
@@ -986,13 +997,22 @@ impl DrawEngine {
                     None
                 },
             });
-        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
-            label: None,
-            color_attachments: &attachments,
-            depth_stencil_attachment: ds_attachment,
-            occlusion_query_set: r.query_set.as_ref(),
-            timestamp_writes: None,
-        });
+        let pass_key: PassKey = (self.state.rt, self.state.ds, r.query_set.is_some());
+        if self.open.as_ref().map(|o| o.1) != Some(pass_key) {
+            self.open = None;
+            let pass = enc
+                .begin_render_pass(&RenderPassDescriptor {
+                    multiview_mask: None,
+                    label: None,
+                    color_attachments: &attachments,
+                    depth_stencil_attachment: ds_attachment,
+                    occlusion_query_set: r.query_set.as_ref(),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime();
+            self.open = Some((pass, pass_key));
+        }
+        let pass = &mut self.open.as_mut().unwrap().0;
         pass.set_pipeline(&pl.pipeline);
         pass.set_bind_group(0, &g0.0, &g0.1);
         pass.set_bind_group(1, &g1.0, &g1.1);
@@ -1002,8 +1022,11 @@ impl DrawEngine {
         if indexed {
             pass.set_index_buffer(ib.as_ref().unwrap().slice(self.state.ib[2] as u64..), ifmt);
         }
+        // The pass outlives this draw: state a draw does not set must not be inherited from the previous one.
         if let Some(vp) = self.state.viewport {
             pass.set_viewport(vp[0], vp[1], vp[2].max(1.), vp[3].max(1.), vp[4], vp[5]);
+        } else {
+            pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
         }
         let scissors = self.state.scissor.filter(|_| {
             r.states
@@ -1019,6 +1042,8 @@ impl DrawEngine {
                 sc[2].max(x).min(width) - x,
                 sc[3].max(y).min(height) - y,
             );
+        } else {
+            pass.set_scissor_rect(0, 0, width, height);
         }
         pass.set_blend_constant(Color {
             r: self.state.factor[0] as f64,
@@ -1050,7 +1075,6 @@ impl DrawEngine {
         if query.is_some() {
             pass.end_occlusion_query();
         }
-        drop(pass);
         for target in self
             .state
             .rt
@@ -1114,8 +1138,8 @@ impl DrawEngine {
             });
             let layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[&bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
             });
             let module = d.create_shader_module(ShaderModuleDescriptor {
                 label: Some(&prog.label),

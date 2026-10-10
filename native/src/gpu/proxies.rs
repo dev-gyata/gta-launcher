@@ -22,13 +22,16 @@ impl Proxies {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn view(
+    /// `open_pass`: the draw engine's open render pass, ended (set to None) before a proxy is refreshed with a pass
+    /// of its own on the same encoder.
+    pub fn view<P>(
         &mut self,
         id: u32,
         b: &Binding,
         r: &Resources,
         d: &Device,
         e: &mut Option<CommandEncoder>,
+        open_pass: &mut Option<P>,
     ) -> Option<TextureView> {
         let srv = r.views.get(&id)?;
         if b.kind == "storage-texture" {
@@ -129,6 +132,7 @@ impl Proxies {
                                 },
                             })]
                         };
+                        *open_pass = None;
                         let mut pass = encoder(d, e).begin_render_pass(&RenderPassDescriptor {
                             label: Some("refresh sampling proxy"),
                             color_attachments: &colors,
@@ -264,8 +268,8 @@ fn pipeline(d: &Device, kind: u8) -> RenderPipeline {
         depth_stencil: if kind == 2 {
             Some(DepthStencilState {
                 format: TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: CompareFunction::Always,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::Always),
                 stencil: Default::default(),
                 bias: Default::default(),
             })
@@ -273,7 +277,7 @@ fn pipeline(d: &Device, kind: u8) -> RenderPipeline {
             None
         },
         multisample: Default::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }

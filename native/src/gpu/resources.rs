@@ -767,7 +767,7 @@ impl Resources {
                 // A newer upload wins, and destroying the resource cancels this
                 // delayed decode just as the worker's object/generation check.
                 if status.is_ok() && token.load(Ordering::Acquire) == generation && w > 0 && h > 0 {
-                    let bytes = mapped.slice(..).get_mapped_range();
+                    let bytes = mapped.slice(..).get_mapped_range().expect("mapped range");
                     let mut out = vec![0; out_bpr * h as usize];
                     match decode_bc(kind, &bytes, 0, bpr as usize, w, h, &mut out, out_bpr) {
                         Ok(()) => submit_queue.write_texture(
@@ -1000,7 +1000,7 @@ impl Resources {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         });
@@ -1081,7 +1081,7 @@ impl Resources {
             let mapped = rb.clone();
             rb.slice(..).map_async(MapMode::Read, move |status| {
                 if status.is_ok() {
-                    let data = mapped.slice(..).get_mapped_range();
+                    let data = mapped.slice(..).get_mapped_range().expect("mapped range");
                     if let Err(error) = completion_memory.write(addr, &data[..n as usize]) {
                         crate::emit(&format!("[gpu] readback: {error:#}"));
                     }
@@ -1152,7 +1152,7 @@ impl Resources {
         let slice_pitch = p[12];
         rb.slice(..).map_async(MapMode::Read, move |status| {
             if status.is_ok() {
-                let data = mapped.slice(..).get_mapped_range();
+                let data = mapped.slice(..).get_mapped_range().expect("mapped range");
                 for z in 0..ms.depth_or_array_layers {
                     for row in 0..rows {
                         let off = ((z * rows + row) * bpr) as usize;
@@ -1213,7 +1213,7 @@ impl Resources {
             let mapped = rb.clone();
             rb.slice(..).map_async(MapMode::Read, move |status| {
                 let result = if status.is_ok() {
-                    let data = mapped.slice(..).get_mapped_range();
+                    let data = mapped.slice(..).get_mapped_range().expect("mapped range");
                     if data
                         .as_chunks::<8>()
                         .0
@@ -1270,7 +1270,7 @@ pub fn map_read(device: &Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>> {
     });
     device.poll(PollType::wait_indefinitely())?;
     rx.recv()??;
-    let data = buffer.slice(..).get_mapped_range().to_vec();
+    let data = buffer.slice(..).get_mapped_range()?.to_vec();
     buffer.unmap();
     Ok(data)
 }
@@ -1297,7 +1297,11 @@ fn make_sampler(device: &Device, w: &[u32]) -> Sampler {
         address_mode_w: address(w[3]),
         mag_filter: linear(4),
         min_filter: linear(16),
-        mipmap_filter: linear(1),
+        mipmap_filter: if linear(1) == FilterMode::Linear {
+            wgpu::MipmapFilterMode::Linear
+        } else {
+            wgpu::MipmapFilterMode::Nearest
+        },
         lod_min_clamp: min,
         lod_max_clamp: max,
         compare: if filter & 128 != 0 {

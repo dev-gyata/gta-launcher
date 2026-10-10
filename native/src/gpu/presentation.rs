@@ -238,23 +238,26 @@ impl Presentation {
                 desired_maximum_frame_latency: 2,
                 alpha_mode: caps.alpha_modes[0],
                 view_formats: vec![],
+                color_space: Default::default(),
             };
             surface.configure(d, &config);
             self.config = Some(config);
         }
         let frame = match surface.get_current_texture() {
-            Ok(f) => f,
-            Err(SurfaceError::Outdated | SurfaceError::Lost) => {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            _ => {
                 surface.configure(d, self.config.as_ref().unwrap());
                 return Ok(());
             }
-            Err(SurfaceError::Timeout) => return Ok(()),
-            Err(e) => return Err(e.into()),
         };
         let format = self.config.as_ref().unwrap().format;
         let pipeline=self.blit.get_or_insert_with(||{
             let module=d.create_shader_module(ShaderModuleDescriptor{label:Some("present blit"),source:ShaderSource::Wgsl("@group(0) @binding(0) var src: texture_2d<f32>;\n@group(0) @binding(1) var smp: sampler;\nstruct Out { @builtin(position) pos: vec4f, @location(0) uv:vec2f };\n@vertex fn vs(@builtin(vertex_index) i:u32)->Out {var p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));var o:Out;o.pos=vec4f(p[i],0,1);o.uv=p[i]*vec2f(0.5,-0.5)+vec2f(0.5);return o;}\n@fragment fn fs(i:Out)->@location(0) vec4f {return textureSampleLevel(src,smp,i.uv,0);}".into())});
-            d.create_render_pipeline(&RenderPipelineDescriptor{label:Some("present"),layout:None,vertex:VertexState{module:&module,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},fragment:Some(FragmentState{module:&module,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(ColorTargetState{format,blend:None,write_mask:ColorWrites::ALL})]}),primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview:None,cache:None})
+            d.create_render_pipeline(&RenderPipelineDescriptor{label:Some("present"),layout:None,vertex:VertexState{module:&module,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[]},fragment:Some(FragmentState{module:&module,entry_point:Some("fs"),compilation_options:Default::default(),targets:&[Some(ColorTargetState{format,blend:None,write_mask:ColorWrites::ALL})]}),primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview_mask:None,cache:None})
         });
         let sampler = self.sampler.get_or_insert_with(|| {
             d.create_sampler(&SamplerDescriptor {
@@ -304,7 +307,7 @@ impl Presentation {
             pass.draw(0..3, 0..1);
         }
         flush(q, e);
-        frame.present();
+        q.present(frame);
         Ok(())
     }
 }
@@ -368,7 +371,7 @@ pub fn screenshot(
     let mut out = vec![0; t.width as usize * t.height as usize * 4];
     let mut non_black = 0;
     {
-        let data = rb.slice(..).get_mapped_range();
+        let data = rb.slice(..).get_mapped_range()?;
         for y in 0..t.height as usize {
             for x in 0..t.width as usize {
                 let o = y * bpr as usize + x * bpp as usize;

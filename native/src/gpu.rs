@@ -105,13 +105,13 @@ pub fn start(r: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
 fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     rt.memory.ptr(ring, size as usize)?;
     let initialized = (|| -> Result<_> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: if cfg!(any(target_os = "macos", target_os = "ios")) {
                 wgpu::Backends::METAL
             } else {
                 wgpu::Backends::VULKAN
             },
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -229,6 +229,12 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
         if op == 1 {
             tail = 64;
             continue;
+        }
+        // Only draws and commands that record nothing (state, object descriptions, the start of a query) leave the render
+        // pass open. Everything else uses the encoder or the queue: uploads in particular must not land in a
+        // submission that still holds earlier draws reading the old contents.
+        if !matches!(op, 0 | 2 | 14..=33 | 45) {
+            draws.end_pass();
         }
         match op {
             0 | 2 => {}
@@ -356,6 +362,7 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
             device.poll(wgpu::PollType::Poll)?;
         }
     }
+    draws.end_pass();
     presentation::flush(&queue, &mut encoder);
     device.poll(wgpu::PollType::wait_indefinitely())?;
     let validation = errors.load(Ordering::Relaxed);
