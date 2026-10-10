@@ -583,16 +583,8 @@ impl DrawEngine {
                 } else {
                     t.format
                 };
-                let view = t.tex.create_view(&TextureViewDescriptor {
-                    format: Some(f),
-                    dimension: Some(TextureViewDimension::D2),
-                    base_mip_level: target[1],
-                    mip_level_count: Some(1),
-                    base_array_layer: target[2],
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                });
-                colors.push(Some(view));
+                // the view is made when a pass begins on these targets, not for every draw
+                colors.push(Some((target[0], target[1], target[2], f)));
                 formats_list.push(Some(f));
                 width = (t.width >> target[1]).max(1);
                 height = (t.height >> target[1]).max(1);
@@ -608,16 +600,7 @@ impl DrawEngine {
         }
         let depth = r.textures.get(&self.state.ds[0]);
         let depth_stencil_present = depth.is_some_and(|t| formats::has_stencil(t.format));
-        let depthview = depth.map(|t| {
-            t.tex.create_view(&TextureViewDescriptor {
-                dimension: Some(TextureViewDimension::D2),
-                base_mip_level: self.state.ds[1],
-                mip_level_count: Some(1),
-                base_array_layer: self.state.ds[2],
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        });
+        let depth_present = depth.is_some();
         if colors.is_empty() {
             if let Some(t) = depth {
                 width = (t.width >> self.state.ds[1]).max(1);
@@ -1003,44 +986,78 @@ impl DrawEngine {
         let query = r.query_slot();
         let enc =
             e.get_or_insert_with(|| d.create_command_encoder(&CommandEncoderDescriptor::default()));
-        let attachments = colors
-            .iter()
-            .map(|v| {
-                v.as_ref().map(|view| RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    },
-                })
-            })
-            .collect::<Vec<_>>();
-        let ds_attachment = depthview
-            .as_ref()
-            .map(|view| RenderPassDepthStencilAttachment {
-                view,
-                depth_ops: if self.state.ds[4] & 1 == 0 {
-                    Some(Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    })
-                } else {
-                    None
-                },
-                stencil_ops: if depth_stencil_present && self.state.ds[4] & 2 == 0 {
-                    Some(Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    })
-                } else {
-                    None
-                },
-            });
         let pass_key: PassKey = (self.state.rt, self.state.ds, r.query_set.is_some());
         if self.open.as_ref().map(|o| o.1) != Some(pass_key) {
             self.open = None;
+            let color_views: Vec<Option<TextureView>> = colors
+                .iter()
+                .map(|c| {
+                    let (id, mip, slice, format) = (*c)?;
+                    Some(
+                        r.textures
+                            .get(&id)?
+                            .tex
+                            .create_view(&TextureViewDescriptor {
+                                format: Some(format),
+                                dimension: Some(TextureViewDimension::D2),
+                                base_mip_level: mip,
+                                mip_level_count: Some(1),
+                                base_array_layer: slice,
+                                array_layer_count: Some(1),
+                                ..Default::default()
+                            }),
+                    )
+                })
+                .collect();
+            let depthview = if depth_present {
+                r.textures.get(&self.state.ds[0]).map(|t| {
+                    t.tex.create_view(&TextureViewDescriptor {
+                        dimension: Some(TextureViewDimension::D2),
+                        base_mip_level: self.state.ds[1],
+                        mip_level_count: Some(1),
+                        base_array_layer: self.state.ds[2],
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+            } else {
+                None
+            };
+            let attachments = color_views
+                .iter()
+                .map(|v| {
+                    v.as_ref().map(|view| RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: Operations {
+                            load: LoadOp::Load,
+                            store: StoreOp::Store,
+                        },
+                    })
+                })
+                .collect::<Vec<_>>();
+            let ds_attachment = depthview
+                .as_ref()
+                .map(|view| RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: if self.state.ds[4] & 1 == 0 {
+                        Some(Operations {
+                            load: LoadOp::Load,
+                            store: StoreOp::Store,
+                        })
+                    } else {
+                        None
+                    },
+                    stencil_ops: if depth_stencil_present && self.state.ds[4] & 2 == 0 {
+                        Some(Operations {
+                            load: LoadOp::Load,
+                            store: StoreOp::Store,
+                        })
+                    } else {
+                        None
+                    },
+                });
             let pass = enc
                 .begin_render_pass(&RenderPassDescriptor {
                     multiview_mask: None,

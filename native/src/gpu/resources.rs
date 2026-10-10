@@ -393,14 +393,14 @@ impl Resources {
             }
             12 | 47 => {
                 if let Some(b) = self.buffers.get_mut(&p[0]) {
-                    let mut data = word_bytes(&p[3..]);
+                    let words = super::protocol::as_bytes(&p[3..]);
                     let n = p[2] as usize;
-                    ensure!(data.len() >= n, "short buffer upload");
-                    data.truncate(n);
+                    ensure!(words.len() >= n, "short buffer upload");
+                    let data = &words[..n];
                     if !b.shadow.is_empty() {
                         let a = p[1] as usize;
                         ensure!(a + n <= b.shadow.len(), "buffer upload exceeds shadow");
-                        b.shadow[a..a + n].copy_from_slice(&data);
+                        b.shadow[a..a + n].copy_from_slice(data);
                         b.version += 1;
                     }
                     if b.bind & 4 == 0 || b.bind & !4 != 0 {
@@ -408,9 +408,15 @@ impl Resources {
                         if op != 47 && is_used(p[0]) {
                             flush(queue, e)
                         }
-                        data.resize(n.div_ceil(4) * 4, 0);
-                        if !data.is_empty() {
-                            queue.write_buffer(&b.gpu, u64::from(p[1]), &data)
+                        if n % 4 == 0 {
+                            if n != 0 {
+                                queue.write_buffer(&b.gpu, u64::from(p[1]), data)
+                            }
+                        } else {
+                            // tail bytes: a zero-padded copy (writes are whole words)
+                            let mut padded = data.to_vec();
+                            padded.resize(n.div_ceil(4) * 4, 0);
+                            queue.write_buffer(&b.gpu, u64::from(p[1]), &padded)
                         }
                     }
                 }
