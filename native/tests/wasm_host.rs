@@ -21,7 +21,37 @@ fn fixture(wat: &str) -> Result<Arc<Runtime>> {
         module_ints: Default::default(),
         heap_cap_gb: 3,
         jit: "on".into(),
+        allow_unknown_module: true,
     })
+}
+
+#[test]
+fn a_module_other_than_the_known_build_is_refused() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pg-refuse-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("data"))?;
+    std::fs::write(dir.join("game.wasm"), wat::parse_str("(module)")?)?;
+    std::fs::write(dir.join("data/manifest.json"), br#"{"files":[]}"#)?;
+    let result = Runtime::prepare(RunConfig {
+        build_dir: dir.clone(),
+        data: DataConfig {
+            dir: Some(dir.join("data")),
+            url: None,
+        },
+        cache_dir: dir.join("cache"),
+        support_dir: dir.join("support"),
+        args: vec![],
+        module_ints: Default::default(),
+        heap_cap_gb: 3,
+        jit: "on".into(),
+        allow_unknown_module: false,
+    });
+    let message = format!(
+        "{:#}",
+        result.err().expect("an unknown module must be refused")
+    );
+    assert!(message.contains("refusing to run it"), "{message}");
+    std::fs::remove_dir_all(dir).ok();
+    Ok(())
 }
 #[test]
 fn invoke_longjmp_restores_stack_and_sets_threw_but_preserves_other_traps() -> Result<()> {

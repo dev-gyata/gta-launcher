@@ -7,6 +7,25 @@ use std::sync::{Arc, atomic::Ordering};
 use wasmtime::{Caller, ExternType, Linker, Store, Val};
 const KNOWN: &str = "wasm_now_ms wasm_hang_line_js wasm_audio_publish_js wasm_httpfs_io_start_js wasm_httpfs_manifest_js wasm_userdata_page_js wasm_userdata_put_js wasm_userdata_delete_js wgpu_start_worker wasm_has_page_js wasm_input_publish_js wasm_module_int_js emscripten_get_now wasm_print_line_js emscripten_stack_snapshot emscripten_stack_unwind_buffer emscripten_asm_const_int emscripten_get_heap_max exit invoke_vjj invoke_ij invoke_vj invoke_vjij invoke_jjij invoke_vjii invoke_iji invoke_vjjii invoke_jjiiijij invoke_ijji invoke_ijjiii emscripten_asm_const_int_sync_on_main_thread proc_exit _tzset_js _abort_js clock_time_get fd_close emscripten_date_now _emscripten_thread_set_strongref emscripten_exit_with_live_runtime __syscall_fcntl64 __syscall_openat __syscall_ioctl fd_write fd_read __syscall_fstat64 __syscall_stat64 __syscall_newfstatat __syscall_lstat64 __syscall_ftruncate64 __syscall_getcwd environ_sizes_get environ_get _emscripten_init_main_thread_js _emscripten_thread_mailbox_await fd_seek __syscall_mkdirat _mktime_js _localtime_js _gmtime_js fd_pread _emscripten_receive_on_main_thread_js emscripten_check_blocking_allowed __pthread_create_js _emscripten_thread_cleanup fd_pwrite __syscall_getdents64 __syscall_unlinkat __syscall_rmdir __syscall_renameat __syscall_poll __syscall_statfs64 emscripten_num_logical_cores _emscripten_system _emscripten_notify_mailbox_postmessage emscripten_resize_heap _emscripten_throw_longjmp __syscall_accept4 __syscall_connect __syscall_getsockname __syscall_getsockopt __syscall_recvfrom __syscall_sendto __syscall_setsockopt __syscall_shutdown __syscall_socket";
 const SOCKETS: &str = "__syscall_accept4 __syscall_connect __syscall_getsockname __syscall_getsockopt __syscall_recvfrom __syscall_sendto __syscall_setsockopt __syscall_shutdown __syscall_socket __syscall_bind __syscall_listen";
+/// Calls per import since start (all threads), for `PG_PROFILE=1` in pg-run: which host calls are worth a fast path.
+static COUNTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, Arc<std::sync::atomic::AtomicU64>>>,
+> = std::sync::LazyLock::new(Default::default);
+pub fn profile_report() -> String {
+    let mut v: Vec<(String, u64)> = COUNTS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, c)| (k.clone(), c.load(Ordering::Relaxed)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.iter()
+        .take(20)
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
 pub fn linker(r: &Arc<Runtime>, store: &Store<Host>) -> Result<Linker<Host>> {
     let mut l = Linker::new(&r.engine);
     let mut unknown = Vec::new();
@@ -25,8 +44,46 @@ pub fn linker(r: &Arc<Runtime>, store: &Store<Host>) -> Result<Linker<Host>> {
             bail!("unexpected import type")
         };
         let name = i.name().to_owned();
+        // The clocks are by far the hottest imports (the engine's spin waits read wasm_now_ms ~650,000 times a second while
+        // booting, measured with PG_PROFILE=1): typed closures with no name lookup and no allocation.
+        if matches!(
+            i.name(),
+            "wasm_now_ms" | "emscripten_date_now" | "emscripten_get_now"
+        ) {
+            let count = COUNTS
+                .lock()
+                .unwrap()
+                .entry(name.clone())
+                .or_default()
+                .clone();
+            let monotonic = i.name() == "emscripten_get_now";
+            let (origin, started) = (r.wall_start_ms, r.started);
+            l.func_wrap(
+                i.module(),
+                i.name(),
+                move |mut c: Caller<'_, Host>| -> wasmtime::Result<f64> {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    crate::threads::check(&mut c).map_err(wasmtime::Error::from_anyhow)?;
+                    Ok(if monotonic {
+                        origin + started.elapsed().as_secs_f64() * 1000.
+                    } else {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0., |d| d.as_secs_f64() * 1000.)
+                    })
+                },
+            )?;
+            continue;
+        }
+        let count = COUNTS
+            .lock()
+            .unwrap()
+            .entry(name.clone())
+            .or_default()
+            .clone();
         let result_types = ty.results().collect::<Vec<_>>();
         l.func_new(i.module(), i.name(), ty, move |mut c, a, out| {
+            count.fetch_add(1, Ordering::Relaxed);
             (|| -> anyhow::Result<()> {
                 for (slot, ty) in out.iter_mut().zip(&result_types) {
                     *slot = Val::default_for_ty(ty).context("unsupported host result type")?;

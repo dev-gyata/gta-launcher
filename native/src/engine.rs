@@ -30,7 +30,15 @@ pub struct RunConfig {
     pub heap_cap_gb: u64,
     #[serde(default = "default_jit")]
     pub jit: String,
+    /// Run a game.wasm other than the build this runtime was written for (its imports and asm constants may differ).
+    #[serde(default)]
+    pub allow_unknown_module: bool,
 }
+/// SHA-256 of b/8b0b5899ed/game.wasm, the only build the host imports were ported for. The module runs with the heap
+/// Spectre mitigations off (speed; one trusted program per process), so it is not a sandbox for arbitrary code: anything
+/// else, such as a module a mirror server substituted, is refused unless the caller opts in.
+pub const GAME_WASM_SHA256: &str =
+    "11ca8d2c04c5e843d18ff4aea4899d72c86973c6b031df334e67c446b2ae83e0";
 fn default_cap() -> u64 {
     if cfg!(target_os = "ios") { 6 } else { 16 }
 }
@@ -70,6 +78,8 @@ pub struct Host {
     pub pthread: u64,
     pub pending_mailbox: Arc<AtomicBool>,
     pub keepalive: bool,
+    /// Set by the creating thread when the engine names this thread as frame-critical (threads::observe_log).
+    pub promote: Arc<AtomicBool>,
 }
 impl Runtime {
     pub fn prepare(config: RunConfig) -> Result<Arc<Self>> {
@@ -118,6 +128,10 @@ impl Runtime {
         let engine = Engine::new(&c)?;
         let wasm = std::fs::read(config.build_dir.join("game.wasm"))?;
         let digest = format!("{:x}", Sha256::digest(&wasm));
+        ensure!(
+            digest == GAME_WASM_SHA256 || config.allow_unknown_module,
+            "game.wasm is not build 8b0b5899ed (SHA-256 {digest}); refusing to run it"
+        );
         let target = if pulley {
             "pulley64"
         } else {
@@ -130,11 +144,21 @@ impl Runtime {
             config.heap_cap_gb
         ));
         let t = Instant::now();
-        let module = if cache.exists() {
-            // Only deserialize runtime-created code from the application's private cache.
-            let module = unsafe { Module::deserialize_file(&engine, &cache) }
-                .map_err(anyhow::Error::from)
-                .context("deserialize private module cache")?;
+        // Only deserialize runtime-created code from the application's private cache. A cache this build cannot load
+        // (another Wasmtime patch version or compiler settings) is compiled again, not an error.
+        let cached = if cache.exists() {
+            match unsafe { Module::deserialize_file(&engine, &cache) } {
+                Ok(module) => Some(module),
+                Err(e) => {
+                    crate::emit(&format!("[runtime] cache unusable, compiling again: {e:#}"));
+                    let _ = std::fs::remove_file(&cache);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let module = if let Some(module) = cached {
             crate::emit(&format!(
                 "[runtime] cache hit: {:.3}s; start elapsed {:.3}s",
                 t.elapsed().as_secs_f64(),
@@ -232,6 +256,7 @@ impl Runtime {
                 pthread,
                 pending_mailbox: pending,
                 keepalive: false,
+                promote: Arc::new(AtomicBool::new(false)),
             },
         );
         store.set_epoch_deadline(1);
@@ -316,10 +341,10 @@ impl Runtime {
                 self.memory.0.atomic_wait32(
                     pthread,
                     pthread as u32,
-                    Some(std::time::Duration::from_millis(20)),
+                    Some(crate::threads::IDLE_WAIT),
                 )?;
-                self.memory.store(pthread + 204, 1)?;
                 store.data().pending_mailbox.store(false, Ordering::Release);
+                self.memory.store(pthread + 204, 1)?;
                 call(&mut store, i, "_emscripten_check_mailbox", &[])?;
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(20));

@@ -91,6 +91,7 @@ fn main() -> Result<()> {
         module_ints: Default::default(),
         heap_cap_gb: 16,
         jit: std::env::var("PG_JIT").unwrap_or("on".into()),
+        allow_unknown_module: std::env::var("PG_ALLOW_UNKNOWN_WASM").is_ok_and(|v| v == "1"),
     };
     let r = Runtime::prepare(config)?;
     r.launch()?;
@@ -110,6 +111,12 @@ fn main() -> Result<()> {
             break;
         }
         if limit.is_some_and(|n| boot.elapsed().as_secs() >= n) {
+            if std::env::var("PG_PROFILE").is_ok() {
+                println!(
+                    "[profile] host calls: {}",
+                    pg_runtime::host::profile_report()
+                );
+            }
             r.stop()?;
             break;
         }

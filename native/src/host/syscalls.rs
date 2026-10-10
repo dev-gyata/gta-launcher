@@ -142,9 +142,19 @@ pub fn dispatch(name: &str, a: &[i64], m: &Memory, fs: &mut Fs) -> Result<i64> {
             "__syscall_openat" => {
                 let p = m.cstr(arg(1))?;
                 let flags = a[2] as i32;
-                let path = match fs.path(a[0] as i32, &p) {
-                    Ok(p) => p,
-                    Err(e) => return Ok(io_errno(e)),
+                // game.js creates these devices in its file system (FS.createDevice): the engine seeds its random
+                // generator from /dev/urandom ("[ragenet] Error -199 returned by InitRng" without it).
+                let device = match p.as_str() {
+                    "/dev/urandom" | "/dev/random" => Some("/dev/urandom"),
+                    "/dev/null" => Some("/dev/null"),
+                    _ => None,
+                };
+                let path = match device {
+                    Some(d) => PathBuf::from(d),
+                    None => match fs.path(a[0] as i32, &p) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(io_errno(e)),
+                    },
                 };
                 let mut opts = OpenOptions::new();
                 opts.read(flags & 3 != 1)
@@ -411,11 +421,18 @@ pub fn dispatch(name: &str, a: &[i64], m: &Memory, fs: &mut Fs) -> Result<i64> {
                 for i in 0..a[2] {
                     let v = arg(1) + i as u64 * 16;
                     let p = m.u64(v)?;
-                    let len = m.u64(v + 8)? as usize;
+                    // One iovec in bounded pieces (a short read or write is valid): the length comes from the guest and
+                    // sizes a host buffer.
+                    let len = (m.u64(v + 8)? as usize).min(crate::memory::MAX_COPY);
+                    m.ptr(p, len)?;
                     let n = if write {
                         let bytes = m.read(p, len)?;
                         if a[0] == 1 || a[0] == 2 {
-                            crate::emit(&String::from_utf8_lossy(&bytes).trim_end().to_string());
+                            let text = String::from_utf8_lossy(&bytes).trim_end().to_string();
+                            for line in text.lines() {
+                                crate::threads::observe_log(line);
+                            }
+                            crate::emit(&text);
                             len
                         } else {
                             let Some(d) = fs.fds.get_mut(&(a[0] as i32)) else {

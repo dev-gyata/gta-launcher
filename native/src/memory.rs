@@ -4,6 +4,8 @@ use wasmtime::SharedMemory;
 
 /// Access only ranges owned by the host protocol. Never form a reference to
 /// the entire shared heap while wasm threads can mutate it.
+/// Largest single copy between the heap and a host buffer.
+pub const MAX_COPY: usize = 256 << 20;
 #[derive(Clone)]
 pub struct Memory(pub SharedMemory);
 impl Memory {
@@ -23,6 +25,11 @@ impl Memory {
         })
     }
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        // A copy this large is a guest bug, and allocating it could abort the process.
+        ensure!(
+            len <= MAX_COPY,
+            "host copy of {len} bytes at {addr:#x} refused"
+        );
         let src = self.ptr(addr, len)?;
         let mut bytes = vec![0; len];
         unsafe {

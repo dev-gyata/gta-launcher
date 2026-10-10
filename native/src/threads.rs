@@ -16,12 +16,15 @@ pub fn spawn(runtime: &Arc<Runtime>, pthread: u64, start: u64, arg: u64) -> Resu
         .unwrap()
         .entry(pthread)
         .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    // The creator prints the new thread's name right after creating it (see observe_log): keep its promotion flag at hand.
+    let promote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    LAST_SPAWNED.with(|l| *l.borrow_mut() = Some(promote.clone()));
     let r = runtime.clone();
     let h = std::thread::Builder::new()
         .name(format!("pg-pthread-{pthread:x}"))
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-            if let Err(e) = run(&r, pthread, start, arg) {
+            if let Err(e) = run(&r, pthread, start, arg, promote) {
                 if e.downcast_ref::<eh::Exit>().is_none() && !r.stop.load(Ordering::Acquire) {
                     r.crash(&e);
                 }
@@ -30,8 +33,15 @@ pub fn spawn(runtime: &Arc<Runtime>, pthread: u64, start: u64, arg: u64) -> Resu
     handles.push(h);
     Ok(())
 }
-fn run(r: &Arc<Runtime>, pthread: u64, start: u64, arg: u64) -> Result<()> {
+fn run(
+    r: &Arc<Runtime>,
+    pthread: u64,
+    start: u64,
+    arg: u64,
+    promote: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     let (mut s, i) = r.instance(pthread)?;
+    s.data_mut().promote = promote;
     // initRuntime on a pthread marks initialized, but does NOT call ctors or FS.init.
     let high = r.memory.u64(pthread + 80)?;
     let size = r.memory.u64(pthread + 88)?;
@@ -89,21 +99,20 @@ fn run(r: &Arc<Runtime>, pthread: u64, start: u64, arg: u64) -> Result<()> {
         }
     }
     // JS workers return to their event loop; retain the Store for mailbox callbacks.
+    // Emscripten wakes a thread that waits in its event loop by notifying the pthread address from wasm (no host call
+    // when waiting_async is set), so every wake checks the mailbox. A notify that arrives during the check is not seen by
+    // the next wait: the short timeout picks it up. Only threads parked in their event loop come here (the main thread).
     while s.data().keepalive && !r.stop.load(Ordering::Acquire) {
-        r.memory.0.atomic_wait32(
-            pthread,
-            pthread as u32,
-            Some(std::time::Duration::from_millis(20)),
-        )?;
-        if s.data().pending_mailbox.swap(false, Ordering::AcqRel)
-            || r.mailboxes.lock().unwrap().contains_key(&pthread)
-        {
-            r.memory.store(pthread + 204, 1)?;
-            call(&mut s, i, "_emscripten_check_mailbox", &[])?;
-        }
+        r.memory
+            .0
+            .atomic_wait32(pthread, pthread as u32, Some(IDLE_WAIT))?;
+        s.data().pending_mailbox.store(false, Ordering::Release);
+        r.memory.store(pthread + 204, 1)?;
+        call(&mut s, i, "_emscripten_check_mailbox", &[])?;
     }
     Ok(())
 }
+pub const IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 pub fn await_mailbox(c: &mut Caller<'_, Host>, pthread: u64) -> Result<()> {
     c.data().runtime.memory.store(pthread + 204, 1)?;
     Ok(())
@@ -117,6 +126,9 @@ pub fn notify(c: &mut Caller<'_, Host>, target: u64) -> Result<()> {
     Ok(())
 }
 pub fn check(c: &mut Caller<'_, Host>) -> Result<()> {
+    if c.data().promote.load(Ordering::Relaxed) && c.data().promote.swap(false, Ordering::AcqRel) {
+        set_priority(true);
+    }
     if c.data().pending_mailbox.swap(false, Ordering::AcqRel) && c.data().pthread != 0 {
         let p = c.data().pthread;
         await_mailbox(c, p)?;
@@ -134,16 +146,39 @@ fn set_priority(interactive: bool) {
     }
 }
 #[cfg(not(target_vendor = "apple"))]
-fn set_priority(_interactive: bool) {
+fn set_priority(interactive: bool) {
+    // Linux and Android: a nice value per thread (PRIO_PROCESS with a thread id). Refused without the privilege: ignored.
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+        libc::setpriority(
+            libc::PRIO_PROCESS,
+            libc::gettid() as libc::id_t,
+            if interactive { -8 } else { 0 },
+        );
     }
 }
 
-/// Engine log prefixes contain the emitting role; update QoS once that role is known.
+thread_local! {
+    /// Promotion flag of the thread this thread created last.
+    static LAST_SPAWNED: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The engine names each thread right after creating it, from the creating thread ("[wasm] engine thread 17: [RAGE]
+/// RenderThread" follows that thread's __pthread_create_js; checked in the boot log). The frame-critical ones (render thread,
+/// audio mixer) are flagged and take the interactive class at their next host call (a thread sets only its own class).
+/// Other log lines say nothing about threads (channel tags like "<[RAGE Audio]>" come from any thread).
 pub fn observe_log(line: &str) {
-    if line.starts_with("<RenderThread>") || line.starts_with("<[RAGE Audio]>") {
-        set_priority(true);
+    let Some(name) = line
+        .strip_prefix("[wasm] engine thread ")
+        .and_then(|l| l.split_once(": "))
+        .map(|(_, n)| n)
+    else {
+        return;
+    };
+    if name.contains("RenderThread") || name.contains("mixer") {
+        if let Some(flag) = LAST_SPAWNED.with(|l| l.borrow_mut().take()) {
+            flag.store(true, Ordering::Release);
+            crate::emit(&format!("[threads] interactive priority: {name}"));
+        }
     }
 }
 
