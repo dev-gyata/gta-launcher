@@ -156,9 +156,9 @@ and attachment lists rebuilt per draw, key vectors allocated per draw, the comma
 
 Checked: the window on macOS (`PG_WINDOW=1`) and keyboard input (holding W walks the player); `cargo test` (30 tests);
 `cargo check` for `aarch64-apple-ios` and `aarch64-linux-android` (Android needs the NDK's clang in
-`CC_aarch64_linux_android`). Not checked: mouse, resize, forced BC decoding (`PG_BCDECODE=1`), anything on a phone.
-Known wrong: the minimap does not draw; 750 start-up validation errors (a depth-stencil view format, one render-target
-format).
+`CC_aarch64_linux_android`). Not checked: mouse, resize, anything on a phone.
+Known wrong: 750 start-up validation errors (a depth-stencil view format, one render-target
+format). The minimap does not draw, in the browser build either.
 
 ### Memory by profile, and BC decoding (same Mac, 1280x720, Sandbox Mode, 60 fps cap)
 
