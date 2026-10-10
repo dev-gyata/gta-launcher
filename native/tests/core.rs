@@ -37,6 +37,19 @@ fn guest_paths_stay_inside_the_root() -> anyhow::Result<()> {
     let fs = Fs::new(root.clone())?;
     assert_eq!(fs.path(-100, "/../../etc/passwd")?, root.join("etc/passwd"));
     assert_eq!(fs.path(-100, "tmp/../../x")?, root.join("x"));
+    // a descriptor whose host path is outside the root (a device) is no base for relative paths
+    let mut with_device = Fs::new(root.clone())?;
+    with_device.fds.insert(
+        9,
+        pg_runtime::host::syscalls::Descriptor {
+            file: std::fs::File::open("/dev/null")?,
+            path: "/dev/null".into(),
+            flags: 0,
+            dirpos: 0,
+        },
+    );
+    let e = with_device.path(9, "../etc/passwd").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ENOTDIR));
     std::os::unix::fs::symlink(&outside, root.join("tmp/link"))?;
     let e = fs.path(-100, "/tmp/link/file").unwrap_err();
     assert_eq!(e.raw_os_error(), Some(libc::ELOOP));

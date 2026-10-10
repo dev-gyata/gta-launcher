@@ -78,6 +78,11 @@ impl Fs {
                 .path
                 .clone()
         };
+        // A descriptor of a host device (/dev/urandom, /dev/null) is not a directory of the game's tree: nothing resolves
+        // relative to it.
+        if !base.starts_with(&self.root) {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
         let mut result = base;
         for c in std::path::Path::new(p.trim_start_matches('/')).components() {
             match c {
@@ -94,8 +99,11 @@ impl Fs {
         // ".." cannot climb above the root (above), and nothing below the root may be a symbolic link: the host would
         // follow one out of the game's writable tree. The game cannot create links (no symlink import); one that is there
         // was put there from outside.
+        let Ok(inside) = result.strip_prefix(&self.root) else {
+            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        };
         let mut walked = self.root.clone();
-        for c in result.strip_prefix(&self.root).unwrap_or(std::path::Path::new("")).components() {
+        for c in inside.components() {
             walked.push(c);
             match fs::symlink_metadata(&walked) {
                 Ok(meta) if meta.file_type().is_symlink() => {
