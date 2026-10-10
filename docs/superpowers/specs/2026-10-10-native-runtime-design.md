@@ -14,7 +14,7 @@ A native runtime runs the same `game.wasm` outside the browser: wasmtime for the
 ## Decisions (agreed)
 
 | Topic | Decision |
-|---|---|
+| --- | --- |
 | Code | Our own Rust runtime. [muguet](https://github.com/wakeupbrk/muguet) (GPL-3.0) is a reference for ideas only: **no code copied or translated from it**. We port our own `game.js`, `io_worker.js`, `wgpu_worker.js`. |
 | Language | Rust: wasmtime and wgpu are Rust-native. |
 | Platforms | macOS, iOS, Android. Windows and Linux stay browser-only for now. Bring-up happens on macOS. |
@@ -36,7 +36,7 @@ Each piece gets its own plan and PR. This spec details piece 1; pieces 2–4 are
 
 ## Crate layout (`native/` at the repo root)
 
-```
+```text
 native/
   Cargo.toml            # crate-type = ["staticlib", "cdylib", "rlib"]; bin pg-run
   src/lib.rs
