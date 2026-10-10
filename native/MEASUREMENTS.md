@@ -126,19 +126,36 @@ fixes plus measurements; each must include the requested Codex co-author footer.
 
 ## Piece 2 (GPU renderer) — 2026-10-10
 
-Apple M4 Pro, 1280x720, Sandbox Mode on the GTA V map (a random spot each run, so scenes differ), full settings.
+Apple M4 Pro, 1280x720, Sandbox Mode on the GTA V map, full settings. The spawn point is random, so scenes differ
+between runs (the native figures below are from several runs); frame limiter off (`-frameLimit=0` / `?fps=0`).
 
 | | Native (`pg-run`, wgpu 30 on Metal) | Chrome (browser path, same mirror) |
 | --- | --- | --- |
-| In the world, 60 fps cap | 26-35 fps (about 2,000-2,800 draws a frame) | 62 fps (at the cap) |
-| In the world, uncapped | not measured (below the cap anyway) | 87-123 fps, about 95 on average |
+| In the world, uncapped | 43-61 fps at 2,200-2,800 draws a frame | 87-123 fps, about 95 on average |
+| In the world, 60 fps cap | 50-57 fps | 62 fps (at the cap) |
+| Render passes / submits a frame | about 55 / about 5 | not measured |
 | Validation errors | 750, all during start-up | not measured in this run |
-| Memory footprint in the world | 3.2 GB | not measured |
+| Memory footprint in the world | 3.2-3.6 GB | not measured |
 
-Native is about 3 times slower than Chrome here. The renderer is a first, loose port: what was fixed so far (a render
-pass per draw, a submit per upload, a queue write per draw) took it from 1.4 to about 30 fps; the rest has not been
-compared line by line with `site/wgpu_worker.js` yet (texture views and bind groups are rebuilt per draw, query results
-are resolved and submitted per query, shader pipelines pending).
+Native is at roughly half of Chrome's uncapped rate. How it got here from the first port (each step measured):
 
-Window: works on macOS (`PG_WINDOW=1`); keyboard checked (holding W walks the player). Mouse, resize, forced BC decoding
-(`PG_BCDECODE=1`) and the iOS/Android builds are not checked. The minimap does not draw.
+| Change | Result |
+| --- | --- |
+| First port (wgpu 27) | black picture, ~569,000 validation errors a minute |
+| HDR target feature, query set size | picture, wrong exposure, 10 fps |
+| wgpu 30 (clip distances on Metal) | all shaders valid; 1.4 fps (a render pass per draw, encoded at finish) |
+| One render pass across draws | 8 fps |
+| Submit on upload only when the object is in use; uniforms written once per chunk | 26-32 fps capped |
+| Occlusion queries resolved in one batch per submit | about 47 fps uncapped |
+| Programs shared, compute variants parsed once | about 60 fps uncapped |
+| Fast hash for the per-draw caches | about +10 % draws a second |
+
+The GPU thread is still the bottleneck and its profile is now flat: about 30 % in wgpu's command encoding and
+validation at `finish`, the rest in per-draw work this port still does and `site/wgpu_worker.js` avoids (texture views
+and attachment lists rebuilt per draw, key vectors allocated per draw, the command payload copied out of the ring).
+
+Checked: the window on macOS (`PG_WINDOW=1`) and keyboard input (holding W walks the player); `cargo test` (30 tests);
+`cargo check` for `aarch64-apple-ios` and `aarch64-linux-android` (Android needs the NDK's clang in
+`CC_aarch64_linux_android`). Not checked: mouse, resize, forced BC decoding (`PG_BCDECODE=1`), anything on a phone.
+Known wrong: the minimap does not draw; 750 start-up validation errors (a depth-stencil view format, one render-target
+format).

@@ -1,11 +1,12 @@
 //! D3D allows depth textures in ordinary float slots and SampleCmp on floats.
 //! WebGPU types those bindings differently; refresh a typed proxy after writes.
+// The per-draw caches are keyed by small integer lists: a fast non-cryptographic hash (SipHash was ~9 % of the thread).
 use super::{
     formats,
     resources::{Resources, encoder},
     shaders::Binding,
 };
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use wgpu::*;
 #[derive(Default)]
 pub struct Proxies {

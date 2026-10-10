@@ -24,6 +24,7 @@ pollster = "0.4"
 png = "0.18"
 regex = "1"
 winit = { version = "0.30", features = ["android-native-activity"] }
+rustc-hash = "2"
 
 [dev-dependencies]
 wat = "1"

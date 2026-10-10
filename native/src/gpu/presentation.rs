@@ -170,9 +170,9 @@ impl Presentation {
                         self.instance
                             .create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
                                 raw_window_handle: RawWindowHandle::AndroidNdk(wh),
-                                raw_display_handle: RawDisplayHandle::Android(
+                                raw_display_handle: Some(RawDisplayHandle::Android(
                                     AndroidDisplayHandle::new(),
-                                ),
+                                )),
                             })
                     }?)
                 }

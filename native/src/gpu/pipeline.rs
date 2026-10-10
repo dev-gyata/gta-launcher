@@ -1,4 +1,5 @@
 //! Render/compute execution and caches, following site/wgpu_worker.js.
+// The per-draw caches are keyed by small integer lists: a fast non-cryptographic hash (SipHash was ~9 % of the thread).
 use super::{
     formats,
     resources::Resources,
@@ -7,8 +8,8 @@ use super::{
 };
 use crate::{engine::RunConfig, memory::Memory};
 use anyhow::Result;
+use rustc_hash::FxHashMap as HashMap;
 use std::{
-    collections::HashMap,
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
@@ -203,10 +204,10 @@ impl DrawEngine {
             dispatches: 0,
             sources: Sources::new(c)?,
             compiler: Compiler::new()?,
-            shaders: HashMap::new(),
-            pipelines: HashMap::new(),
-            compute: HashMap::new(),
-            bgs: HashMap::new(),
+            shaders: HashMap::default(),
+            pipelines: HashMap::default(),
+            compute: HashMap::default(),
+            bgs: HashMap::default(),
             ring: UniformRing {
                 chunks: Vec::new(),
                 chunk: 0,
@@ -228,8 +229,8 @@ impl DrawEngine {
                 compare: Some(CompareFunction::LessEqual),
                 ..Default::default()
             }),
-            dummy: HashMap::new(),
-            compute_variants: HashMap::new(),
+            dummy: HashMap::default(),
+            compute_variants: HashMap::default(),
             open: None,
             proxies: super::proxies::Proxies::new(),
         })

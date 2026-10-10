@@ -1,13 +1,14 @@
 //! Resource half of the worker protocol. All GPU objects stay on the GPU thread.
+// The per-draw caches are keyed by small integer lists: a fast non-cryptographic hash (SipHash was ~9 % of the thread).
 use super::{
     bc_decode::{BcKind, decode_bc},
     formats::*,
 };
 use crate::memory::Memory;
 use anyhow::{Result, ensure};
+use rustc_hash::FxHashMap as HashMap;
 use std::{
     cell::RefCell,
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -200,17 +201,17 @@ impl Texture {
 impl Resources {
     pub fn new(device: &Device, _queue: &Queue, bc_decode: bool) -> Self {
         Self {
-            textures: HashMap::new(),
-            buffers: HashMap::new(),
-            views: HashMap::new(),
-            layouts: HashMap::new(),
-            states: HashMap::new(),
-            queries: HashMap::new(),
+            textures: HashMap::default(),
+            buffers: HashMap::default(),
+            views: HashMap::default(),
+            layouts: HashMap::default(),
+            states: HashMap::default(),
+            queries: HashMap::default(),
             query_set: None,
             active_query: None,
             next_query: 0,
             bc_decode,
-            mip_pipelines: HashMap::new(),
+            mip_pipelines: HashMap::default(),
             mip_sampler: device.create_sampler(&SamplerDescriptor {
                 mag_filter: FilterMode::Linear,
                 min_filter: FilterMode::Linear,
@@ -329,7 +330,7 @@ impl Resources {
                         bytes: total,
                         generation: 0,
                         decode_generation: Arc::new(AtomicU64::new(0)),
-                        target_views: RefCell::new(HashMap::new()),
+                        target_views: RefCell::new(HashMap::default()),
                         mip_passes: RefCell::new(Vec::new()),
                     },
                 );
