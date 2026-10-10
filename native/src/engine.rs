@@ -53,6 +53,10 @@ pub struct Status {
     pub heap_mb: u64,
     pub crash: String,
     pub first_gpu_ms: Option<u64>,
+    pub first_present_ms: Option<u64>,
+    pub validation_errors: u64,
+    pub gpu_error: String,
+    pub draws_per_frame: f64,
 }
 pub struct Runtime {
     pub engine: Engine,
@@ -226,6 +230,10 @@ impl Runtime {
                 heap_mb,
                 crash: String::new(),
                 first_gpu_ms: None,
+                first_present_ms: None,
+                validation_errors: 0,
+                gpu_error: String::new(),
+                draws_per_frame: 0.,
             }),
             io_started: AtomicBool::new(false),
             gpu_started: AtomicBool::new(false),

@@ -19,6 +19,12 @@ sha2 = "0.10"
 libc = "0.2"
 ureq = "3"
 log = "0.4"
+wgpu = "27"
+pollster = "0.4"
+png = "0.18"
+regex = "1"
+winit = { version = "0.30", features = ["android-native-activity"] }
 
 [dev-dependencies]
 wat = "1"
+naga = { version = "27", features = ["wgsl-in"] }

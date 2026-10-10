@@ -109,6 +109,7 @@ pub extern "C" fn pg_stop() -> i32 {
     };
     if result == 0 {
         *RUNTIME.lock().unwrap() = None;
+        crate::gpu::detach_surface();
     }
     result
 }
@@ -127,9 +128,35 @@ pub extern "C" fn pg_status() -> *const c_char {
     *status = Some(CString::new(json).unwrap());
     status.as_ref().unwrap().as_ptr()
 }
+/// # Safety
+/// The native layer/window must remain alive until pg_stop has joined the GPU thread.
 #[unsafe(no_mangle)]
-pub extern "C" fn pg_attach_surface(_handle: *mut c_void, _width: u32, _height: u32) -> i32 {
-    -1
+pub unsafe extern "C" fn pg_attach_surface(handle: *mut c_void, width: u32, height: u32) -> i32 {
+    match unsafe { crate::gpu::attach_surface(handle, width, height) } {
+        Ok(()) => {
+            if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+                let b = r.input_block.load(Ordering::Acquire);
+                if b != 0 {
+                    let _ = crate::input::resize(&r.memory, b, width, height);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            emit(&format!("[gpu] attach surface: {e:#}"));
+            -1
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_set_suspended(value: bool) {
+    crate::gpu::set_suspended(value);
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        let block = r.input_block.load(Ordering::Acquire);
+        if block != 0 {
+            let _ = r.memory.store(block + 280, u32::from(!value));
+        }
+    }
 }
 
 /// Release a line delivered by pg_log_fn after the asynchronous consumer copied it.

@@ -1,6 +1,7 @@
 #ifndef PG_RUNTIME_H
 #define PG_RUNTIME_H
 #include <stdint.h>
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,7 +17,10 @@ int32_t pg_start(const char *config_json);
 int32_t pg_stop(void);
 /* JSON pointer valid until the next pg_status call. */
 const char *pg_status(void);
+/* native_handle is CAMetalLayer* (Apple) or ANativeWindow* (Android).
+ * Caller keeps it alive until pg_stop finishes. */
 int32_t pg_attach_surface(void *native_handle, uint32_t w, uint32_t h);
+void pg_set_suspended(bool suspended);
 #ifdef __cplusplus
 }
 #endif

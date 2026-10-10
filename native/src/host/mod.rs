@@ -236,7 +236,7 @@ pub fn dispatch(c: &mut Caller<'_, Host>, name: &str, args: &[Val]) -> Result<f6
             0.
         }
         "wgpu_start_worker" => {
-            crate::gpu::start(&r, u(0))?;
+            crate::gpu::start(&r, u(0), u(1) as u32)?;
             0.
         }
         "wasm_audio_publish_js" => {
@@ -253,7 +253,12 @@ pub fn dispatch(c: &mut Caller<'_, Host>, name: &str, args: &[Val]) -> Result<f6
                     .find_map(|s| s.strip_prefix(prefix)?.parse().ok())
                     .unwrap_or(default)
             };
-            crate::input::publish(&m, u(0), get("-width=", 1280), get("-height=", 720))?;
+            let (width, height) =
+                crate::gpu::surface_size().unwrap_or((get("-width=", 1280), get("-height=", 720)));
+            crate::input::publish(&m, u(0), width, height)?;
+            if crate::gpu::is_suspended() {
+                m.store(u(0) + 280, 0)?;
+            }
             0.
         }
         "wasm_module_int_js" => *r
