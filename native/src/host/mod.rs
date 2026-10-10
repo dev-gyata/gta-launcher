@@ -255,7 +255,7 @@ pub fn dispatch(c: &mut Caller<'_, Host>, name: &str, args: &[Val]) -> Result<f6
             };
             let (width, height) =
                 crate::gpu::surface_size().unwrap_or((get("-width=", 1280), get("-height=", 720)));
-            crate::input::publish(&m, u(0), width, height)?;
+            crate::input::publish(&m, u(0), width, height, r.config.start_mode)?;
             if crate::gpu::is_suspended() {
                 m.store(u(0) + 280, 0)?;
             }

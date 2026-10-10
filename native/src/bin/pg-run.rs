@@ -96,6 +96,15 @@ fn main() -> Result<()> {
         heap_cap_gb: 16,
         jit: std::env::var("PG_JIT").unwrap_or("on".into()),
         allow_unknown_module: std::env::var("PG_ALLOW_UNKNOWN_WASM").is_ok_and(|v| v == "1"),
+        start_mode: match std::env::var("PG_MODE").unwrap_or_default().as_str() {
+            "" => 0,
+            "story" => 1,
+            "sandbox" => 2,
+            "sandbox_env_test" => 3,
+            other => anyhow::bail!(
+                "unknown PG_MODE {other:?}; expected story, sandbox or sandbox_env_test"
+            ),
+        },
     };
     let r = Runtime::prepare(config)?;
     if windowed {
@@ -214,7 +223,20 @@ fn run_window(runtime: std::sync::Arc<Runtime>) -> Result<()> {
                                 w.set_cursor_visible(true);
                             }
                         }
-                        self.input.key(m, b, &event)?;
+                        if let PhysicalKey::Code(code) = event.physical_key {
+                            // winit names its key codes like the DOM's KeyboardEvent.code
+                            let text = event.text.as_ref().and_then(|t| {
+                                let mut units = t.encode_utf16();
+                                units.next().filter(|_| units.next().is_none())
+                            });
+                            self.input.key(
+                                m,
+                                b,
+                                &format!("{code:?}"),
+                                event.state == ElementState::Pressed,
+                                text,
+                            )?;
+                        }
                     }
                     WindowEvent::MouseInput { state, button, .. } if b != 0 => {
                         if state == ElementState::Pressed
@@ -228,15 +250,28 @@ fn run_window(runtime: std::sync::Arc<Runtime>) -> Result<()> {
                             self.input.set_locked(m, b, locked)?;
                             w.set_cursor_visible(!locked);
                         }
+                        let bit = match button {
+                            winit::event::MouseButton::Left => 0,
+                            winit::event::MouseButton::Right => 1,
+                            winit::event::MouseButton::Middle => 2,
+                            winit::event::MouseButton::Back => 3,
+                            winit::event::MouseButton::Forward => 4,
+                            winit::event::MouseButton::Other(n) => u32::from(n),
+                        };
                         self.input
-                            .button(m, b, button, state == ElementState::Pressed)?;
+                            .button(m, b, bit, state == ElementState::Pressed)?;
                     }
                     WindowEvent::CursorMoved { position, .. } if b != 0 && !self.input.locked() => {
                         self.input.motion(m, b, position.x, position.y, false)?
                     }
-                    WindowEvent::MouseWheel { delta, .. } if b != 0 => {
-                        self.input.wheel(m, b, delta)?
-                    }
+                    WindowEvent::MouseWheel { delta, .. } if b != 0 => self.input.wheel(
+                        m,
+                        b,
+                        match delta {
+                            winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(y) / 3.0,
+                            winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
+                        },
+                    )?,
                     _ => {}
                 }
                 Ok(())

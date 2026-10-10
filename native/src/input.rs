@@ -4,26 +4,16 @@ use std::{
     collections::HashSet,
     sync::atomic::{AtomicU8, Ordering},
 };
-use winit::{
-    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta},
-    keyboard::{KeyCode, PhysicalKey},
-};
 
 /// homepage.html installInput: focus, mouse centre, window size and start choice.
-pub fn publish(m: &Memory, block: u64, width: u32, height: u32) -> Result<()> {
+/// `start_mode`: 0 the start menu asks, 1 Story Mode, 2 Sandbox Mode, 3 Sandbox Mode on env_test.
+pub fn publish(m: &Memory, block: u64, width: u32, height: u32, start_mode: u32) -> Result<()> {
     m.store(block + 256 + 6 * 4, 1)?;
     m.store(block + 256, width / 2)?;
     m.store(block + 260, height / 2)?;
     resize(m, block, width, height)?;
-    let mode = std::env::var("PG_MODE").unwrap_or_default();
-    let mode = match mode.as_str() {
-        "" => 0,
-        "story" => 1,
-        "sandbox" => 2,
-        "sandbox_env_test" => 3,
-        _ => anyhow::bail!("unknown PG_MODE {mode:?}; expected story, sandbox or sandbox_env_test"),
-    };
-    m.store(block + 440, mode)?;
+    anyhow::ensure!(start_mode <= 3, "unknown start mode {start_mode}");
+    m.store(block + 440, start_mode)?;
     Ok(())
 }
 pub fn resize(m: &Memory, block: u64, width: u32, height: u32) -> Result<()> {
@@ -32,9 +22,11 @@ pub fn resize(m: &Memory, block: u64, width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 /// Host-held keys preserve numpad flight aliases when either physical key remains down.
+/// Keys are named by their DOM `KeyboardEvent.code` ("KeyW", "ShiftLeft", "Numpad8"), as site/homepage.html does: the
+/// launcher (Flutter key events) and pg-run (winit) both have that name at hand.
 #[derive(Default)]
 pub struct WindowInput {
-    held: HashSet<KeyCode>,
+    held: HashSet<String>,
     buttons: u32,
     locked: bool,
     wheel: f64,
@@ -62,16 +54,16 @@ impl WindowInput {
     fn sync_keys(&self, m: &Memory, b: u64) -> Result<()> {
         let mut keys = [0u8; 256];
         for key in &self.held {
-            if let Some(vk) = virtual_key(*key) {
+            if let Some(vk) = virtual_key(key) {
                 keys[vk] = 0x80;
             }
-            let alias = match key {
-                KeyCode::KeyI => Some(0x68),
-                KeyCode::KeyK => Some(0x62),
-                KeyCode::KeyJ => Some(0x64),
-                KeyCode::KeyL => Some(0x66),
-                KeyCode::KeyU => Some(0x67),
-                KeyCode::KeyO => Some(0x69),
+            let alias = match key.as_str() {
+                "KeyI" => Some(0x68),
+                "KeyK" => Some(0x62),
+                "KeyJ" => Some(0x64),
+                "KeyL" => Some(0x66),
+                "KeyU" => Some(0x67),
+                "KeyO" => Some(0x69),
                 _ => None,
             };
             if let Some(a) = alias {
@@ -86,32 +78,41 @@ impl WindowInput {
         }
         Ok(())
     }
-    pub fn key(&mut self, m: &Memory, b: u64, event: &KeyEvent) -> Result<()> {
-        if let PhysicalKey::Code(code) = event.physical_key {
-            if event.state == ElementState::Pressed {
-                self.held.insert(code);
-            } else {
-                self.held.remove(&code);
-            }
-            self.sync_keys(m, b)?;
-            if event.state == ElementState::Pressed {
-                let special = match code {
-                    KeyCode::Enter => Some(13),
-                    KeyCode::Backspace => Some(8),
-                    _ => None,
-                };
-                if let Some(c) = special {
-                    self.text(m, b, c)?;
-                } else if !self.held.contains(&KeyCode::ControlLeft)
-                    && !self.held.contains(&KeyCode::ControlRight)
-                    && !self.held.contains(&KeyCode::SuperLeft)
-                    && !self.held.contains(&KeyCode::SuperRight)
-                    && let Some(text) = &event.text
-                    && text.chars().count() == 1
-                    && let Some(c) = text.encode_utf16().next()
-                {
-                    self.text(m, b, c)?;
-                }
+    /// `text`: the UTF-16 unit the key press typed, if it typed exactly one (text entry in the game's menus).
+    pub fn key(
+        &mut self,
+        m: &Memory,
+        b: u64,
+        code: &str,
+        pressed: bool,
+        text: Option<u16>,
+    ) -> Result<()> {
+        if pressed {
+            self.held.insert(code.to_owned());
+        } else {
+            self.held.remove(code);
+        }
+        self.sync_keys(m, b)?;
+        if pressed {
+            let special = match code {
+                "Enter" => Some(13),
+                "Backspace" => Some(8),
+                _ => None,
+            };
+            let modifier = [
+                "ControlLeft",
+                "ControlRight",
+                "MetaLeft",
+                "MetaRight",
+                "SuperLeft",
+                "SuperRight",
+            ]
+            .iter()
+            .any(|k| self.held.contains(*k));
+            if let Some(c) = special {
+                self.text(m, b, c)?;
+            } else if let Some(c) = text.filter(|_| !modifier) {
+                self.text(m, b, c)?;
             }
         }
         Ok(())
@@ -125,15 +126,9 @@ impl WindowInput {
         }
         Ok(())
     }
-    pub fn button(&mut self, m: &Memory, b: u64, button: MouseButton, pressed: bool) -> Result<()> {
-        let bit = match button {
-            MouseButton::Left => 0,
-            MouseButton::Right => 1,
-            MouseButton::Middle => 2,
-            MouseButton::Back => 3,
-            MouseButton::Forward => 4,
-            MouseButton::Other(n) => u32::from(n).min(31),
-        };
+    /// `bit`: 0 left, 1 right, 2 middle, 3 back, 4 forward.
+    pub fn button(&mut self, m: &Memory, b: u64, bit: u32, pressed: bool) -> Result<()> {
+        let bit = bit.min(31);
         if pressed {
             self.buttons |= 1 << bit;
         } else {
@@ -157,19 +152,17 @@ impl WindowInput {
         m.store(b + 260, oldy.saturating_add(dy).clamp(0, height - 1) as u32)?;
         Ok(())
     }
-    pub fn wheel(&mut self, m: &Memory, b: u64, delta: MouseScrollDelta) -> Result<()> {
-        self.wheel += match delta {
-            MouseScrollDelta::LineDelta(_, y) => f64::from(y) / 3.0,
-            MouseScrollDelta::PixelDelta(p) => p.y / 100.0,
-        };
+    /// `notches`: wheel detents, fractions accumulate.
+    pub fn wheel(&mut self, m: &Memory, b: u64, notches: f64) -> Result<()> {
+        self.wheel += notches;
         let n = self.wheel.trunc() as i32;
         self.wheel -= f64::from(n);
         m.word(b + 272)?.fetch_add(n as u32, Ordering::AcqRel);
         Ok(())
     }
 }
-fn virtual_key(code: KeyCode) -> Option<usize> {
-    let name = format!("{code:?}");
+fn virtual_key(code: &str) -> Option<usize> {
+    let name = code;
     if let Some(n) = name.strip_prefix("Key")
         && n.len() == 1
     {
@@ -190,53 +183,53 @@ fn virtual_key(code: KeyCode) -> Option<usize> {
         return Some(0x6f + n);
     }
     Some(match code {
-        KeyCode::Backspace => 8,
-        KeyCode::Tab => 9,
-        KeyCode::Enter => 13,
-        KeyCode::NumpadEnter => 0xfd,
-        KeyCode::Pause => 0x13,
-        KeyCode::CapsLock => 0x14,
-        KeyCode::Escape => 0x1b,
-        KeyCode::Space => 0x20,
-        KeyCode::PageUp => 0x21,
-        KeyCode::PageDown => 0x22,
-        KeyCode::End => 0x23,
-        KeyCode::Home => 0x24,
-        KeyCode::ArrowLeft => 0x25,
-        KeyCode::ArrowUp => 0x26,
-        KeyCode::ArrowRight => 0x27,
-        KeyCode::ArrowDown => 0x28,
-        KeyCode::PrintScreen => 0x2c,
-        KeyCode::Insert => 0x2d,
-        KeyCode::Delete => 0x2e,
-        KeyCode::SuperLeft => 0x5b,
-        KeyCode::SuperRight => 0x5c,
-        KeyCode::ContextMenu => 0x5d,
-        KeyCode::NumpadMultiply => 0x6a,
-        KeyCode::NumpadAdd => 0x6b,
-        KeyCode::NumpadSubtract => 0x6d,
-        KeyCode::NumpadDecimal => 0x6e,
-        KeyCode::NumpadDivide => 0x6f,
-        KeyCode::NumLock => 0x90,
-        KeyCode::ScrollLock => 0x91,
-        KeyCode::ShiftLeft => 0xa0,
-        KeyCode::ShiftRight => 0xa1,
-        KeyCode::ControlLeft => 0xa2,
-        KeyCode::ControlRight => 0xa3,
-        KeyCode::AltLeft => 0xa4,
-        KeyCode::AltRight => 0xa5,
-        KeyCode::Semicolon => 0xba,
-        KeyCode::Equal => 0xbb,
-        KeyCode::Comma => 0xbc,
-        KeyCode::Minus => 0xbd,
-        KeyCode::Period => 0xbe,
-        KeyCode::Slash => 0xbf,
-        KeyCode::Backquote => 0xc0,
-        KeyCode::BracketLeft => 0xdb,
-        KeyCode::Backslash => 0xdc,
-        KeyCode::BracketRight => 0xdd,
-        KeyCode::Quote => 0xde,
-        KeyCode::IntlBackslash => 0xe2,
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "NumpadEnter" => 0xfd,
+        "Pause" => 0x13,
+        "CapsLock" => 0x14,
+        "Escape" => 0x1b,
+        "Space" => 0x20,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "End" => 0x23,
+        "Home" => 0x24,
+        "ArrowLeft" => 0x25,
+        "ArrowUp" => 0x26,
+        "ArrowRight" => 0x27,
+        "ArrowDown" => 0x28,
+        "PrintScreen" => 0x2c,
+        "Insert" => 0x2d,
+        "Delete" => 0x2e,
+        "SuperLeft" | "MetaLeft" => 0x5b,
+        "SuperRight" | "MetaRight" => 0x5c,
+        "ContextMenu" => 0x5d,
+        "NumpadMultiply" => 0x6a,
+        "NumpadAdd" => 0x6b,
+        "NumpadSubtract" => 0x6d,
+        "NumpadDecimal" => 0x6e,
+        "NumpadDivide" => 0x6f,
+        "NumLock" => 0x90,
+        "ScrollLock" => 0x91,
+        "ShiftLeft" => 0xa0,
+        "ShiftRight" => 0xa1,
+        "ControlLeft" => 0xa2,
+        "ControlRight" => 0xa3,
+        "AltLeft" => 0xa4,
+        "AltRight" => 0xa5,
+        "Semicolon" => 0xba,
+        "Equal" => 0xbb,
+        "Comma" => 0xbc,
+        "Minus" => 0xbd,
+        "Period" => 0xbe,
+        "Slash" => 0xbf,
+        "Backquote" => 0xc0,
+        "BracketLeft" => 0xdb,
+        "Backslash" => 0xdc,
+        "BracketRight" => 0xdd,
+        "Quote" => 0xde,
+        "IntlBackslash" => 0xe2,
         _ => return None,
     })
 }
@@ -255,11 +248,11 @@ mod tests {
         let m = memory();
         let mut input = WindowInput::default();
         let block = 64;
-        input.held.insert(KeyCode::KeyI);
-        input.held.insert(KeyCode::Numpad8);
+        input.held.insert("KeyI".into());
+        input.held.insert("Numpad8".into());
         input.sync_keys(&m, block).unwrap();
         assert_eq!(m.read(block + 0x68, 1).unwrap(), [0x80]);
-        input.held.remove(&KeyCode::KeyI);
+        input.held.remove("KeyI");
         input.sync_keys(&m, block).unwrap();
         assert_eq!(m.read(block + 0x68, 1).unwrap(), [0x80]);
         input.focus(&m, block, false).unwrap();
@@ -277,7 +270,7 @@ mod tests {
         assert_eq!(m.load(block + 260).unwrap(), 0);
         assert_eq!(m.load(block + 264).unwrap(), 120);
         assert_eq!(m.load(block + 268).unwrap() as i32, -3);
-        input.button(&m, block, MouseButton::Right, true).unwrap();
+        input.button(&m, block, 1, true).unwrap();
         assert_eq!(m.load(block + 276).unwrap(), 2);
         for _ in 0..65 {
             input.text(&m, block, 65).unwrap();

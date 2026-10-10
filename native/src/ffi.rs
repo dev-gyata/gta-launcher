@@ -175,3 +175,72 @@ pub unsafe extern "C" fn pg_free_log_line(line: *const c_char) {
 pub extern "C" fn pg_pending_log_lines() -> u64 {
     PENDING_LOGS.load(Ordering::Acquire)
 }
+
+/// Keyboard and mouse state of the launcher's game view (site/homepage.html installInput).
+static INPUT: Mutex<Option<crate::input::WindowInput>> = Mutex::new(None);
+/// Runs `f` with the input state and the game's input block, once the game has published one.
+fn with_input(
+    f: impl FnOnce(&mut crate::input::WindowInput, &crate::memory::Memory, u64) -> anyhow::Result<()>,
+) -> i32 {
+    let Some(r) = RUNTIME.lock().unwrap().clone() else {
+        return -1;
+    };
+    let block = r.input_block.load(Ordering::Acquire);
+    if block == 0 {
+        return -1;
+    }
+    let mut input = INPUT.lock().unwrap();
+    match f(input.get_or_insert_with(Default::default), &r.memory, block) {
+        Ok(()) => 0,
+        Err(e) => {
+            emit(&format!("[input] {e:#}"));
+            -1
+        }
+    }
+}
+/// `code`: the DOM KeyboardEvent.code of the key ("KeyW", "ShiftLeft"). `text`: the UTF-16 unit the press typed, or 0.
+/// # Safety
+/// `code` must point to a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_key(code: *const c_char, pressed: bool, text: u32) -> i32 {
+    if code.is_null() {
+        return -1;
+    }
+    let Ok(code) = unsafe { CStr::from_ptr(code) }.to_str() else {
+        return -1;
+    };
+    with_input(|i, m, b| {
+        i.key(
+            m,
+            b,
+            code,
+            pressed,
+            u16::try_from(text).ok().filter(|c| *c != 0),
+        )
+    })
+}
+/// `button`: 0 left, 1 right, 2 middle, 3 back, 4 forward.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_mouse_button(button: u32, pressed: bool) -> i32 {
+    with_input(|i, m, b| i.button(m, b, button, pressed))
+}
+/// Pointer position in back-buffer pixels, or a movement when `relative` (captured mouse).
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_mouse_move(x: f64, y: f64, relative: bool) -> i32 {
+    with_input(|i, m, b| i.motion(m, b, x, y, relative))
+}
+/// Wheel detents (fractions accumulate).
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_mouse_wheel(notches: f64) -> i32 {
+    with_input(|i, m, b| i.wheel(m, b, notches))
+}
+/// Whether the game holds the pointer (the page's pointer lock): mouse movement then arrives as relative motion.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_set_pointer_locked(locked: bool) -> i32 {
+    with_input(|i, m, b| i.set_locked(m, b, locked))
+}
+/// Focus of the game view; losing it releases every key and button.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_set_focus(focused: bool) -> i32 {
+    with_input(|i, m, b| i.focus(m, b, focused))
+}

@@ -30,6 +30,9 @@ pub struct RunConfig {
     pub heap_cap_gb: u64,
     #[serde(default = "default_jit")]
     pub jit: String,
+    /// 0 the start menu asks, 1 Story Mode, 2 Sandbox Mode, 3 Sandbox Mode on env_test (the page's ?mode= and ?map=).
+    #[serde(default)]
+    pub start_mode: u32,
     /// Run a game.wasm other than the build this runtime was written for (its imports and asm constants may differ).
     #[serde(default)]
     pub allow_unknown_module: bool,

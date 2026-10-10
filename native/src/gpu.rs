@@ -27,6 +27,7 @@ static SURFACE: Mutex<Option<SurfaceRequest>> = Mutex::new(None);
 static SURFACE_VERSION: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 enum SurfaceRequest {
+    #[cfg(feature = "window")]
     Window(Arc<winit::window::Window>),
     Native {
         handle: usize,
@@ -49,9 +50,11 @@ pub(crate) fn instance() -> &'static wgpu::Instance {
     })
 }
 /// The surface of the window given to set_window, until the GPU thread takes it.
+#[cfg(feature = "window")]
 pub(crate) static WINDOW_SURFACE: Mutex<Option<wgpu::Surface<'static>>> = Mutex::new(None);
 /// Call on the thread that created the window (the main thread on Apple platforms): AppKit gives out the view, and
 /// lets a Metal layer be attached to it, on that thread only.
+#[cfg(feature = "window")]
 pub fn set_window(window: Arc<winit::window::Window>) -> Result<()> {
     *WINDOW_SURFACE.lock().unwrap() = Some(instance().create_surface(window.clone())?);
     *SURFACE.lock().unwrap() = Some(SurfaceRequest::Window(window));
@@ -87,6 +90,7 @@ pub fn set_suspended(value: bool) {
 }
 pub fn surface_size() -> Option<(u32, u32)> {
     match SURFACE.lock().unwrap().as_ref() {
+        #[cfg(feature = "window")]
         Some(SurfaceRequest::Window(w)) => {
             let s = w.inner_size();
             Some((s.width.max(1), s.height.max(1)))

@@ -22,6 +22,7 @@ fn fixture(wat: &str) -> Result<Arc<Runtime>> {
         heap_cap_gb: 3,
         jit: "on".into(),
         allow_unknown_module: true,
+        start_mode: 0,
     })
 }
 
@@ -44,6 +45,7 @@ fn a_module_other_than_the_known_build_is_refused() -> anyhow::Result<()> {
         heap_cap_gb: 3,
         jit: "on".into(),
         allow_unknown_module: false,
+        start_mode: 0,
     });
     let message = format!(
         "{:#}",

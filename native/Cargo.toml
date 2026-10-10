@@ -9,6 +9,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "pg-run"
 path = "src/bin/pg-run.rs"
+required-features = ["window"]
+
+[features]
+default = ["window"]
+window = ["dep:winit"]
 
 [dependencies]
 wasmtime = { version = "49", default-features = false, features = ["runtime", "threads", "cranelift", "pulley", "std", "parallel-compilation", "anyhow"] }
@@ -23,7 +28,9 @@ wgpu = "30"
 pollster = "0.4"
 png = "0.18"
 regex = "1"
-winit = { version = "0.30", features = ["android-native-activity"] }
+# Only pg-run opens a window. The library handed to the launcher has none of it: winit's Android glue expects an
+# android_main the launcher does not have.
+winit = { version = "0.30", optional = true }
 rustc-hash = "2"
 
 [dev-dependencies]

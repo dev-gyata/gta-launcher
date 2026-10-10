@@ -145,6 +145,7 @@ impl Presentation {
         self.version = version;
         self.surface = match &self.request {
             // made on the window's own thread by set_window
+            #[cfg(feature = "window")]
             Some(SurfaceRequest::Window(_)) => super::WINDOW_SURFACE.lock().unwrap().take(),
             Some(SurfaceRequest::Native { handle, .. }) => {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -159,7 +160,7 @@ impl Presentation {
                 }
                 #[cfg(target_os = "android")]
                 {
-                    use winit::raw_window_handle::{
+                    use wgpu::rwh::{
                         AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle,
                         RawWindowHandle,
                     };
@@ -202,6 +203,7 @@ impl Presentation {
             return Ok(());
         };
         let (w, h) = match &self.request {
+            #[cfg(feature = "window")]
             Some(SurfaceRequest::Window(window)) => {
                 let s = window.inner_size();
                 (s.width, s.height)
