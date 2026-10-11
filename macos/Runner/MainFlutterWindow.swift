@@ -10,6 +10,7 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    NativeGameControls.register(with: flutterViewController.registrar(forPlugin: "NativeGameControls"))
     NativeGameViewFactory.register(with: flutterViewController.registrar(forPlugin: "NativeGameView"))
 
     super.awakeFromNib()

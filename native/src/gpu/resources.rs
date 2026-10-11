@@ -1,7 +1,9 @@
 //! Resource half of the worker protocol. All GPU objects stay on the GPU thread.
 // The per-draw caches are keyed by small integer lists: a fast non-cryptographic hash (SipHash was ~9 % of the thread).
 use super::{
-    bc_decode::{BcKind, decode_bc},
+    bc_decode::BcKind,
+    conversion::{Conversion, Scratch},
+    diagnostics::{Details, Recorder},
     formats::*,
 };
 use crate::memory::Memory;
@@ -10,11 +12,374 @@ use rustc_hash::FxHashMap as HashMap;
 use std::{
     cell::RefCell,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 use wgpu::*;
+
+#[cfg(all(test, target_os = "macos"))]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn submitted_readback_completes_after_source_destruction_with_flag_diagnostics() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let trace = Recorder::new(true);
+        let mut resources = Resources::new(&device, &queue, false);
+        resources.set_diagnostics(trace.clone(), false);
+        resources
+            .execute(11, &[7, 16, 0, 0, 0], &memory, &device, &queue, &mut None)
+            .unwrap();
+        let bytes = [0x5a; 16];
+        queue.write_buffer(&resources.buffers[&7].gpu, 0, &bytes);
+        memory.store(32, 1).unwrap();
+        let mut request = [0; 17];
+        request[0] = 7;
+        request[9] = 64;
+        request[13] = 1;
+        request[14] = 16;
+        request[15] = 32;
+        resources
+            .execute(42, &request, &memory, &device, &queue, &mut None)
+            .unwrap();
+        resources
+            .execute(4, &[7], &memory, &device, &queue, &mut None)
+            .unwrap();
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        assert_eq!(memory.read(64, 16).unwrap(), bytes);
+        assert_eq!(memory.load(32).unwrap(), 0);
+        let events = trace.snapshot();
+        let scheduled = events
+            .iter()
+            .find(|e| e.kind == "buffer_readback_scheduled")
+            .unwrap();
+        let completed = events
+            .iter()
+            .find(|e| e.kind == "buffer_readback_flag_complete")
+            .unwrap();
+        assert_eq!(scheduled.details.flag_value, 1);
+        assert_eq!(completed.details.flag_value, 0);
+        assert_eq!(
+            (
+                scheduled.details.resource,
+                scheduled.details.address,
+                scheduled.details.length
+            ),
+            (7, 64, 16)
+        );
+        assert!(completed.sequence > scheduled.sequence);
+    }
+
+    #[test]
+    fn destroyed_query_is_invalidated_before_submit_runs_completion() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let mut resources = Resources::new(&device, &queue, false);
+        resources
+            .execute(44, &[7, 0, 64, 0], &memory, &device, &queue, &mut None)
+            .unwrap();
+        memory.store(64, 0xdeadbeef).unwrap();
+        memory.put64(72, 0x1122334455667788).unwrap();
+        queue.submit([device.create_command_encoder(&Default::default()).finish()]);
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        let alive = resources.queries[&7].alive.clone();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completion = completed.clone();
+        let result_memory = memory.clone();
+        queue.on_submitted_work_done(move || {
+            store_if_alive(&alive, &result_memory, 64, 1, 3);
+            completion.store(true, Ordering::Release);
+        });
+        let mut encoder = Some(device.create_command_encoder(&Default::default()));
+        resources
+            .execute(4, &[7], &memory, &device, &queue, &mut encoder)
+            .unwrap();
+        assert!(
+            completed.load(Ordering::Acquire),
+            "destroy's submit must run the already completed callback"
+        );
+        assert_eq!(
+            memory.load(64).unwrap(),
+            0xdeadbeef,
+            "completion must not overwrite a destroyed query result"
+        );
+        assert_eq!(memory.u64(72).unwrap(), 0x1122334455667788);
+    }
+
+    #[test]
+    fn depth_stencil_shader_view_passes_metal_validation() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: Features::DEPTH32FLOAT_STENCIL8,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let mut resources = Resources::new(&device, &queue, false);
+        let mut encoder = None;
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        resources
+            .execute(
+                3,
+                &[1, 2, 64, 64, 1, 1, 1, 20, BIND_DS | BIND_SRV, 1],
+                &memory,
+                &device,
+                &queue,
+                &mut encoder,
+            )
+            .unwrap();
+        resources.create_view(&[2, 0, 1, 21, 4, 0, 1, 0, 1], false, &device);
+        let error = pollster::block_on(scope.pop());
+        assert!(
+            error.is_none(),
+            "depth shader view failed validation: {error:?}"
+        );
+    }
+
+    #[test]
+    fn unsupported_indirect_buffer_keeps_gpu_write_and_readback_usages() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let mut resources = Resources::new(&device, &queue, false);
+        resources.indirect_execution = false;
+        resources
+            .execute(
+                11,
+                &[1, 32, BIND_UAV, 16, 0],
+                &memory,
+                &device,
+                &queue,
+                &mut None,
+            )
+            .unwrap();
+        let usage = resources.buffers[&1].gpu.usage();
+        assert!(!usage.contains(BufferUsages::INDIRECT));
+        assert!(
+            usage.contains(BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST)
+        );
+    }
+    #[test]
+    fn converted_uploads_preserve_partial_mips_array_and_volume_slices() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let mut resources = Resources::new(&device, &queue, true);
+        for dimension in [2, 3] {
+            for dxgi in [65, 71] {
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                resources
+                    .execute(
+                        3,
+                        &[1, dimension, 16, 16, 4, 2, 2, dxgi, BIND_SRV, 1],
+                        &memory,
+                        &device,
+                        &queue,
+                        &mut None,
+                    )
+                    .unwrap();
+                let (source, pitch, rows) = if dxgi == 65 {
+                    ((0..32).map(|n| n as u8 + 1).collect::<Vec<_>>(), 4, 4)
+                } else {
+                    (
+                        vec![
+                            0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0, 0xe0, 0x07, 0, 0, 0, 0, 0, 0,
+                        ],
+                        8,
+                        1,
+                    )
+                };
+                let mut command = vec![1, 1, 0, 4, 4, 0, 4, 4, 2, pitch, rows, source.len() as u32];
+                command.extend(
+                    source
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| u32::from_le_bytes(*chunk)),
+                );
+                resources
+                    .execute(13, &command, &memory, &device, &queue, &mut None)
+                    .unwrap();
+                let rb = read_buffer(&device, 256 * 8 * 2);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_texture_to_buffer(
+                    TexelCopyTextureInfo {
+                        texture: &resources.textures[&1].tex,
+                        mip_level: 1,
+                        origin: Origin3d::ZERO,
+                        aspect: TextureAspect::All,
+                    },
+                    TexelCopyBufferInfo {
+                        buffer: &rb,
+                        layout: TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256),
+                            rows_per_image: Some(8),
+                        },
+                    },
+                    Extent3d {
+                        width: 8,
+                        height: 8,
+                        depth_or_array_layers: 2,
+                    },
+                );
+                queue.submit([encoder.finish()]);
+                let bytes = map_read(&device, &rb).unwrap();
+                for z in 0..2 {
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let offset = z * 256 * 8 + y * 256 + x * 4;
+                            let expected = if x >= 4 && y >= 4 {
+                                if dxgi == 65 {
+                                    [0, 0, 0, source[z * 16 + (y - 4) * 4 + x - 4]]
+                                } else if z == 0 {
+                                    [255, 0, 0, 255]
+                                } else {
+                                    [0, 255, 0, 255]
+                                }
+                            } else {
+                                [0, 0, 0, 0]
+                            };
+                            assert_eq!(
+                                &bytes[offset..offset + 4],
+                                expected,
+                                "dimension={dimension}, dxgi={dxgi}, slice={z}, ({x},{y})"
+                            );
+                        }
+                    }
+                }
+                assert!(pollster::block_on(scope.pop()).is_none());
+            }
+        }
+        assert!(
+            resources.conversion_scratch_peak_bytes()
+                <= super::super::conversion::SCRATCH_LIMIT as u64
+        );
+    }
+    #[test]
+    fn native_bc_small_mip_accepts_physical_block_extent() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: Features::TEXTURE_COMPRESSION_BC,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let mut resources = Resources::new(&device, &queue, false);
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        resources
+            .execute(
+                3,
+                &[1, 2, 4, 4, 1, 3, 1, 71, BIND_SRV, 1],
+                &memory,
+                &device,
+                &queue,
+                &mut None,
+            )
+            .unwrap();
+        let command = [1, 2, 0, 0, 0, 0, 4, 4, 1, 8, 1, 8, 0x0000f800, 0];
+        resources
+            .execute(13, &command, &memory, &device, &queue, &mut None)
+            .unwrap();
+        queue.submit([]);
+        device.poll(PollType::wait_indefinitely()).unwrap();
+        assert!(pollster::block_on(scope.pop()).is_none());
+        let mut invalid = command;
+        invalid[6] = 8;
+        assert!(
+            resources
+                .execute(13, &invalid, &memory, &device, &queue, &mut None)
+                .is_err()
+        );
+        let mut invalid = command;
+        invalid[3] = 1;
+        assert!(
+            resources
+                .execute(13, &invalid, &memory, &device, &queue, &mut None)
+                .is_err()
+        );
+        resources
+            .execute(
+                3,
+                &[1, 2, 4, 4, 1, 3, 1, 28, BIND_SRV, 1],
+                &memory,
+                &device,
+                &queue,
+                &mut None,
+            )
+            .unwrap();
+        assert!(
+            resources
+                .execute(13, &command, &memory, &device, &queue, &mut None)
+                .is_err(),
+            "uncompressed mips must not gain block padding"
+        );
+    }
+}
 
 pub struct Texture {
     pub tex: wgpu::Texture,
@@ -61,6 +426,7 @@ pub struct State {
     pub kind: u32,
     pub words: Vec<u32>,
     pub sampler: Option<Sampler>,
+    pub nonfiltering_sampler: Option<Sampler>,
 }
 #[derive(Clone)]
 pub struct InputElement {
@@ -89,12 +455,18 @@ pub struct Resources {
     pub query_set: Option<QuerySet>,
     pub active_query: Option<u32>,
     pub next_query: u32,
+    pub indirect_execution: bool,
+    pub base_vertex_supported: bool,
     queries: HashMap<u32, Query>,
     bc_decode: bool,
+    conversion_scratch: Arc<Mutex<Scratch>>,
+    diagnostics: Recorder,
+    trusted_engine: bool,
     mip_pipelines: HashMap<TextureFormat, RenderPipeline>,
     mip_sampler: Sampler,
 }
 thread_local! {
+    static DIAGNOSTICS: RefCell<Recorder> = const {RefCell::new(Recorder::disabled())};
     /// Objects (buffers and textures, by D3D object id) that commands recorded since the last submit read or write:
     /// site/wgpu_worker.js usedInEncoder. An upload to one of them submits first (the recorded draws need the old
     /// contents: D3D semantics); an upload to anything else does not interrupt the encoder. GPU thread only.
@@ -137,9 +509,30 @@ pub fn take_stats() -> (String, u32) {
     (text, PASSES.with(|p| p.replace(0)))
 }
 pub fn flush(queue: &Queue, encoder: &mut Option<CommandEncoder>) {
+    let trace = DIAGNOSTICS.with(|r| r.borrow().clone());
     let resolves = record_resolves(encoder); // into this encoder: no command buffer of their own
     if let Some(e) = encoder.take() {
+        trace.record(
+            "submit",
+            Details {
+                opcode: CURRENT_OP.with(|o| o.get()),
+                ..Default::default()
+            },
+        );
         queue.submit([e.finish()]);
+        if trace.enabled() {
+            let completion_trace = trace.clone();
+            let scheduled = trace.enabled().then(std::time::Instant::now);
+            queue.on_submitted_work_done(move || {
+                completion_trace.record(
+                    "submit_complete",
+                    Details {
+                        age_us: super::diagnostics::age_us(scheduled),
+                        ..Default::default()
+                    },
+                )
+            });
+        }
         SUBMITS.with(|s| s.borrow_mut()[CURRENT_OP.with(|o| o.get()) as usize & 63] += 1);
     }
     if let Some((layout, map)) = resolves {
@@ -147,8 +540,23 @@ pub fn flush(queue: &Queue, encoder: &mut Option<CommandEncoder>) {
     }
     let events = PENDING_EVENTS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     if !events.is_empty() {
+        let scheduled = trace.enabled().then(std::time::Instant::now);
         queue.on_submitted_work_done(move || {
             for (alive, memory, addr, result, seq) in &events {
+                trace.record(
+                    if alive.load(Ordering::Acquire) {
+                        "query_event_complete"
+                    } else {
+                        "query_event_invalidated"
+                    },
+                    Details {
+                        address: *addr,
+                        length: 16,
+                        generation: u64::from(*seq),
+                        age_us: super::diagnostics::age_us(scheduled),
+                        ..Default::default()
+                    },
+                );
                 store_if_alive(alive, memory, *addr, *result, *seq);
             }
         });
@@ -201,6 +609,11 @@ impl Texture {
     }
 }
 impl Resources {
+    pub fn set_diagnostics(&mut self, recorder: Recorder, trusted_engine: bool) {
+        DIAGNOSTICS.with(|r| *r.borrow_mut() = recorder.clone());
+        self.diagnostics = recorder;
+        self.trusted_engine = trusted_engine;
+    }
     pub fn new(device: &Device, _queue: &Queue, bc_decode: bool) -> Self {
         Self {
             textures: HashMap::default(),
@@ -212,7 +625,12 @@ impl Resources {
             query_set: None,
             active_query: None,
             next_query: 0,
+            indirect_execution: true,
+            base_vertex_supported: true,
             bc_decode,
+            conversion_scratch: Arc::new(Mutex::new(Scratch::default())),
+            diagnostics: Recorder::default(),
+            trusted_engine: false,
             mip_pipelines: HashMap::default(),
             mip_sampler: device.create_sampler(&SamplerDescriptor {
                 mag_filter: FilterMode::Linear,
@@ -238,6 +656,9 @@ impl Resources {
         self.next_query += 1;
         self.queries.get_mut(&id)?.slots.push(n);
         Some(n)
+    }
+    pub fn conversion_scratch_peak_bytes(&self) -> u64 {
+        self.conversion_scratch.lock().unwrap().peak as u64
     }
     pub fn memory_bytes(&self) -> (u64, u64) {
         (
@@ -338,8 +759,38 @@ impl Resources {
                 );
             }
             4 => {
+                self.diagnostics.record(
+                    "destroy",
+                    Details {
+                        resource: p[0],
+                        ..Default::default()
+                    },
+                );
+                // submit can synchronously invoke completed callbacks. Invalidate
+                // first: their result words may already be freed by the guest.
+                if let Some(q) = self.queries.remove(&p[0]) {
+                    self.diagnostics.record(
+                        "query_invalidated",
+                        Details {
+                            resource: p[0],
+                            query: p[0],
+                            address: q.addr,
+                            length: 16,
+                            ..Default::default()
+                        },
+                    );
+                    q.alive.store(false, Ordering::Release);
+                }
                 flush(queue, e);
                 if let Some(t) = self.textures.remove(&p[0]) {
+                    self.diagnostics.record(
+                        "texture_invalidated",
+                        Details {
+                            resource: p[0],
+                            generation: t.decode_generation.load(Ordering::Acquire),
+                            ..Default::default()
+                        },
+                    );
                     t.decode_generation.store(u64::MAX, Ordering::Release);
                     t.tex.destroy()
                 }
@@ -349,10 +800,6 @@ impl Resources {
                 self.views.remove(&p[0]);
                 self.layouts.remove(&p[0]);
                 self.states.remove(&p[0]);
-                if let Some(q) = self.queries.remove(&p[0]) {
-                    // its result words belong to the game's query object, which is gone after this command
-                    q.alive.store(false, Ordering::Release);
-                }
             }
             11 => {
                 let size = u64::from(p[1]);
@@ -369,7 +816,7 @@ impl Resources {
                 if p[2] & (8 | 128) != 0 {
                     usage |= BufferUsages::STORAGE
                 }
-                if p[3] & 16 != 0 {
+                if p[3] & 16 != 0 && self.indirect_execution {
                     usage |= BufferUsages::INDIRECT
                 }
                 let gpu = device.create_buffer(&BufferDescriptor {
@@ -427,76 +874,142 @@ impl Resources {
                 }
             }
             13 => {
+                ensure!(p.len() >= 12, "short texture upload");
                 if let Some(t) = self.textures.get_mut(&p[0]) {
                     if is_used(p[0]) {
                         flush(queue, e);
                     }
-                    let mut data = word_bytes(&p[12..]);
-                    data.truncate(p[11] as usize);
-                    let (mut w, mut h, depth) = (p[6], p[7], p[8]);
-                    let (mut bpr, mut rpi) = (p[9], p[10]);
-                    if t.a8 {
-                        let mut out = vec![0; (w * h * 4) as usize];
-                        for y in 0..h {
-                            for x in 0..w {
-                                out[((y * w + x) * 4 + 3) as usize] = data[(y * bpr + x) as usize]
-                            }
-                        }
-                        data = out;
-                        bpr = w * 4;
-                    }
-                    if let Some(kind) = t.decode {
-                        let ms = t.mip_size(p[1]);
-                        w = w.min(ms.width - p[3]);
-                        h = h.min(ms.height - p[4]);
-                        let out_bpr = w as usize * kind.texel_bytes();
-                        let out_slice = out_bpr * h as usize;
-                        let src_slice =
-                            bpr as usize * if rpi == 0 { p[7].div_ceil(4) } else { rpi } as usize;
-                        let mut out = vec![0; out_slice * depth as usize];
-                        for z in 0..depth as usize {
-                            decode_bc(
-                                kind,
-                                &data,
-                                z * src_slice,
-                                bpr as usize,
-                                w,
-                                h,
-                                &mut out[z * out_slice..(z + 1) * out_slice],
-                                out_bpr,
-                            )?;
-                        }
-                        data = out;
-                        bpr = out_bpr as u32;
-                        rpi = h;
-                    }
-                    queue.write_texture(
-                        TexelCopyTextureInfo {
-                            texture: &t.tex,
-                            mip_level: p[1],
-                            origin: Origin3d {
-                                x: p[3],
-                                y: p[4],
-                                z: if t.dimension == TextureDimension::D3 {
-                                    p[5]
-                                } else {
-                                    p[2]
-                                },
-                            },
-                            aspect: TextureAspect::All,
-                        },
-                        &data,
-                        TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(bpr),
-                            rows_per_image: Some(rpi),
-                        },
-                        Extent3d {
-                            width: w,
-                            height: h,
-                            depth_or_array_layers: depth,
-                        },
+                    let payload = super::protocol::as_bytes(&p[12..]);
+                    let length = p[11] as usize;
+                    ensure!(length <= payload.len(), "short texture payload");
+                    let data = &payload[..length];
+                    ensure!(p[1] < t.mips, "invalid texture mip");
+                    let ms = t.mip_size(p[1]);
+                    ensure!(
+                        p[3] < ms.width && p[4] < ms.height,
+                        "texture upload origin out of bounds"
                     );
+                    // Native BC copies address physical compression blocks, including
+                    // the padded 4x4 block for a logical 1x1/2x2 mip. CPU-decoded
+                    // destinations receive only the logical texels from that same block.
+                    let (_, format_bw, format_bh) = block_info(t.format);
+                    let (bw, bh) = if t.decode.is_some() {
+                        (4, 4)
+                    } else {
+                        (format_bw, format_bh)
+                    };
+                    let physical_w = ms.width.div_ceil(bw) * bw;
+                    let physical_h = ms.height.div_ceil(bh) * bh;
+                    ensure!(
+                        p[3].is_multiple_of(bw)
+                            && p[4].is_multiple_of(bh)
+                            && p[6] > 0
+                            && p[7] > 0
+                            && p[6] <= physical_w - p[3]
+                            && p[7] <= physical_h - p[4],
+                        "texture upload extent out of bounds: id={} DXGI={} GPU={:?} mip={} origin=({},{}) upload={}x{} logical={}x{} physical={}x{} block={}x{}",
+                        p[0],
+                        t.dxgi,
+                        t.format,
+                        p[1],
+                        p[3],
+                        p[4],
+                        p[6],
+                        p[7],
+                        ms.width,
+                        ms.height,
+                        physical_w,
+                        physical_h,
+                        bw,
+                        bh
+                    );
+                    let (w, h, depth) = if t.decode.is_some() {
+                        (p[6].min(ms.width - p[3]), p[7].min(ms.height - p[4]), p[8])
+                    } else {
+                        (p[6], p[7], p[8])
+                    };
+                    let origin = Origin3d {
+                        x: p[3],
+                        y: p[4],
+                        z: if t.dimension == TextureDimension::D3 {
+                            p[5]
+                        } else {
+                            p[2]
+                        },
+                    };
+                    ensure!(
+                        depth > 0
+                            && origin.z.checked_add(depth).is_some_and(|n| n
+                                <= if t.dimension == TextureDimension::D3 {
+                                    ms.depth_or_array_layers
+                                } else {
+                                    t.depth
+                                }),
+                        "texture upload slices out of bounds"
+                    );
+                    let conversion = t
+                        .decode
+                        .map(Conversion::Bc)
+                        .or_else(|| t.a8.then_some(Conversion::Alpha));
+                    if let Some(kind) = conversion {
+                        let block = if t.decode.is_some() { 4 } else { 1 };
+                        let rows = if p[10] == 0 {
+                            p[7].div_ceil(block)
+                        } else {
+                            p[10]
+                        };
+                        self.conversion_scratch.lock().unwrap().convert(
+                            kind,
+                            data,
+                            (p[9] as usize, rows as usize),
+                            (w, h, depth),
+                            |x, y, z, tw, th, tile, pitch| {
+                                queue.write_texture(
+                                    TexelCopyTextureInfo {
+                                        texture: &t.tex,
+                                        mip_level: p[1],
+                                        origin: Origin3d {
+                                            x: origin.x + x,
+                                            y: origin.y + y,
+                                            z: origin.z + z,
+                                        },
+                                        aspect: TextureAspect::All,
+                                    },
+                                    tile,
+                                    TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(pitch),
+                                        rows_per_image: Some(th),
+                                    },
+                                    Extent3d {
+                                        width: tw,
+                                        height: th,
+                                        depth_or_array_layers: 1,
+                                    },
+                                )
+                            },
+                        )?;
+                    } else {
+                        queue.write_texture(
+                            TexelCopyTextureInfo {
+                                texture: &t.tex,
+                                mip_level: p[1],
+                                origin,
+                                aspect: TextureAspect::All,
+                            },
+                            data,
+                            TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(p[9]),
+                                rows_per_image: Some(p[10]),
+                            },
+                            Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: depth,
+                            },
+                        );
+                    }
                     t.generation += 1;
                     t.decode_generation.fetch_add(1, Ordering::Release);
                 }
@@ -524,12 +1037,25 @@ impl Resources {
                 } else {
                     None
                 };
+                let nonfiltering_sampler =
+                    if p[1] == 3 && !device.features().contains(Features::FLOAT32_FILTERABLE) {
+                        if words[0] & 0x7f == 0 {
+                            sampler.clone()
+                        } else {
+                            let mut point_words = words.clone();
+                            point_words[0] &= 128;
+                            Some(make_sampler(device, &point_words))
+                        }
+                    } else {
+                        None
+                    };
                 self.states.insert(
                     p[0],
                     State {
                         kind: p[1],
                         words,
                         sampler,
+                        nonfiltering_sampler,
                     },
                 );
             }
@@ -728,7 +1254,13 @@ impl Resources {
                 TextureAspect::All
             };
             v.view = Some(t.tex.create_view(&TextureViewDescriptor {
-                format: Some(v.format),
+                // Let wgpu choose the aspect-specific format (Depth32Float or
+                // Depth24Plus) when sampling a combined depth/stencil texture.
+                format: if is_depth(t.format) {
+                    None
+                } else {
+                    Some(v.format)
+                },
                 dimension: Some(dim),
                 aspect,
                 base_mip_level: mip,
@@ -813,7 +1345,11 @@ impl Resources {
             && texel_bytes(s.format) == kind.block_bytes() as u32
         {
             let bpr = (extent.width * kind.block_bytes() as u32).div_ceil(256) * 256;
-            let rb = read_buffer(device, u64::from(bpr) * u64::from(extent.height));
+            let readback_bytes = u64::from(bpr)
+                .checked_mul(u64::from(extent.height))
+                .and_then(|n| n.checked_mul(u64::from(extent.depth_or_array_layers)))
+                .ok_or_else(|| anyhow::anyhow!("BC readback size overflow"))?;
+            let rb = read_buffer(device, readback_bytes);
             encoder(device, e).copy_texture_to_buffer(
                 TexelCopyTextureInfo {
                     texture: &s.tex,
@@ -833,41 +1369,96 @@ impl Resources {
             );
             flush(queue, e);
             let ds = d.mip_size(dm);
-            let w = (extent.width * 4).min(ds.width - dest.x);
-            let h = (extent.height * 4).min(ds.height - dest.y);
-            let out_bpr = w as usize * kind.texel_bytes();
+            ensure!(
+                dest.x < ds.width && dest.y < ds.height,
+                "BC copy destination out of bounds"
+            );
+            let w = extent
+                .width
+                .checked_mul(4)
+                .ok_or_else(|| anyhow::anyhow!("BC copy width overflow"))?
+                .min(ds.width - dest.x);
+            let h = extent
+                .height
+                .checked_mul(4)
+                .ok_or_else(|| anyhow::anyhow!("BC copy height overflow"))?
+                .min(ds.height - dest.y);
+            let layers = if d.dimension == TextureDimension::D3 {
+                ds.depth_or_array_layers
+            } else {
+                d.depth
+            };
+            ensure!(
+                dest.z
+                    .checked_add(extent.depth_or_array_layers)
+                    .is_some_and(|n| n <= layers),
+                "BC copy destination slices out of bounds"
+            );
+            let scratch = self.conversion_scratch.clone();
             let generation = d.decode_generation.fetch_add(1, Ordering::AcqRel) + 1;
             let token = d.decode_generation.clone();
             let texture = d.tex.clone();
             let submit_queue = queue.clone();
             let mapped = rb.clone();
+            let trace = self.diagnostics.clone();
+            let details = Details {
+                resource: p[5],
+                destination_resource: p[0],
+                generation,
+                ..Default::default()
+            };
+            trace.record("bc_copy_scheduled", details);
+            let scheduled = trace.enabled().then(std::time::Instant::now);
             rb.slice(..).map_async(MapMode::Read, move |status| {
+                trace.record(
+                    if status.is_ok() {
+                        "bc_copy_map_complete"
+                    } else {
+                        "bc_copy_map_failed"
+                    },
+                    Details {
+                        age_us: super::diagnostics::age_us(scheduled),
+                        current_generation: token.load(Ordering::Acquire),
+                        ..details
+                    },
+                );
                 // A newer upload wins, and destroying the resource cancels this
                 // delayed decode just as the worker's object/generation check.
                 if status.is_ok() && token.load(Ordering::Acquire) == generation && w > 0 && h > 0 {
                     let bytes = mapped.slice(..).get_mapped_range().expect("mapped range");
-                    let mut out = vec![0; out_bpr * h as usize];
-                    match decode_bc(kind, &bytes, 0, bpr as usize, w, h, &mut out, out_bpr) {
-                        Ok(()) => submit_queue.write_texture(
-                            TexelCopyTextureInfo {
-                                texture: &texture,
-                                mip_level: dm,
-                                origin: dest,
-                                aspect: TextureAspect::All,
-                            },
-                            &out,
-                            TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(out_bpr as u32),
-                                rows_per_image: Some(h),
-                            },
-                            Extent3d {
-                                width: w,
-                                height: h,
-                                depth_or_array_layers: 1,
-                            },
-                        ),
-                        Err(error) => crate::emit(&format!("[gpu] BC decode copy: {error:#}")),
+                    let result = scratch.lock().unwrap().convert(
+                        Conversion::Bc(kind),
+                        &bytes,
+                        (bpr as usize, extent.height as usize),
+                        (w, h, extent.depth_or_array_layers),
+                        |x, y, z, tw, th, tile, pitch| {
+                            submit_queue.write_texture(
+                                TexelCopyTextureInfo {
+                                    texture: &texture,
+                                    mip_level: dm,
+                                    origin: Origin3d {
+                                        x: dest.x + x,
+                                        y: dest.y + y,
+                                        z: dest.z + z,
+                                    },
+                                    aspect: TextureAspect::All,
+                                },
+                                tile,
+                                TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(pitch),
+                                    rows_per_image: Some(th),
+                                },
+                                Extent3d {
+                                    width: tw,
+                                    height: th,
+                                    depth_or_array_layers: 1,
+                                },
+                            )
+                        },
+                    );
+                    if let Err(error) = result {
+                        crate::emit(&format!("[gpu] BC decode copy: {error:#}"));
                     }
                 }
                 mapped.unmap();
@@ -1126,6 +1717,31 @@ impl Resources {
             pass.draw(0..3, 0..1);
         }
     }
+    fn readback_diagnostic_details(
+        &self,
+        memory: &Memory,
+        resource: u32,
+        address: u64,
+        length: u64,
+        flag: u64,
+    ) -> Details {
+        let mut details = Details {
+            resource,
+            address,
+            length,
+            flag,
+            ..Default::default()
+        };
+        details.flag_value = observed_readback_flag(&self.diagnostics, memory, flag);
+        if self.diagnostics.enabled() && self.trusted_engine && flag >= 68 {
+            // Recognized engine ReadbackDestination: flag is at +68; metadata
+            // belongs to the destination, not the source GPU resource.
+            details.destination_resource = memory.load(flag - 60).unwrap_or(0);
+            details.allocation_address = memory.u64(flag - 44).unwrap_or(0);
+            details.allocation_length = memory.u64(flag - 36).unwrap_or(0);
+        }
+        details
+    }
     fn readback(
         &self,
         p: &[u32],
@@ -1157,7 +1773,23 @@ impl Resources {
             flush(queue, e);
             let completion_memory = memory.clone();
             let mapped = rb.clone();
+            let trace = self.diagnostics.clone();
+            let details = self.readback_diagnostic_details(memory, p[0], addr, u64::from(n), flag);
+            trace.record("buffer_readback_scheduled", details);
+            let scheduled = trace.enabled().then(std::time::Instant::now);
             rb.slice(..).map_async(MapMode::Read, move |status| {
+                trace.record(
+                    if status.is_ok() {
+                        "buffer_readback_map_complete"
+                    } else {
+                        "buffer_readback_map_failed"
+                    },
+                    Details {
+                        age_us: super::diagnostics::age_us(scheduled),
+                        flag_value: observed_readback_flag(&trace, &completion_memory, flag),
+                        ..details
+                    },
+                );
                 if status.is_ok() {
                     let data = mapped.slice(..).get_mapped_range().expect("mapped range");
                     if let Err(error) = completion_memory.write(addr, &data[..n as usize]) {
@@ -1166,6 +1798,14 @@ impl Resources {
                 }
                 mapped.unmap();
                 readback_done(&completion_memory, flag);
+                trace.record(
+                    "buffer_readback_flag_complete",
+                    Details {
+                        age_us: super::diagnostics::age_us(scheduled),
+                        flag_value: observed_readback_flag(&trace, &completion_memory, flag),
+                        ..details
+                    },
+                );
             });
             return Ok(());
         }
@@ -1249,7 +1889,27 @@ impl Resources {
         let mapped = rb.clone();
         let row_pitch = p[11];
         let slice_pitch = p[12];
+        let trace = self.diagnostics.clone();
+        let length = u64::from(ms.depth_or_array_layers.saturating_sub(1))
+            .saturating_mul(u64::from(slice_pitch))
+            .saturating_add(u64::from(rows.saturating_sub(1)).saturating_mul(u64::from(row_pitch)))
+            .saturating_add(u64::from(row_bytes));
+        let details = self.readback_diagnostic_details(memory, p[0], addr, length, flag);
+        trace.record("texture_readback_scheduled", details);
+        let scheduled = trace.enabled().then(std::time::Instant::now);
         rb.slice(..).map_async(MapMode::Read, move |status| {
+            trace.record(
+                if status.is_ok() {
+                    "texture_readback_map_complete"
+                } else {
+                    "texture_readback_map_failed"
+                },
+                Details {
+                    age_us: super::diagnostics::age_us(scheduled),
+                    flag_value: observed_readback_flag(&trace, &completion_memory, flag),
+                    ..details
+                },
+            );
             if status.is_ok() {
                 let data = mapped.slice(..).get_mapped_range().expect("mapped range");
                 for z in 0..ms.depth_or_array_layers {
@@ -1267,6 +1927,14 @@ impl Resources {
             }
             mapped.unmap();
             readback_done(&completion_memory, flag);
+            trace.record(
+                "texture_readback_flag_complete",
+                Details {
+                    age_us: super::diagnostics::age_us(scheduled),
+                    flag_value: observed_readback_flag(&trace, &completion_memory, flag),
+                    ..details
+                },
+            );
         });
         Ok(())
     }
@@ -1288,12 +1956,24 @@ impl Resources {
             self.active_query = None;
         }
         let (addr, seq) = (q.addr, p[1]);
+        self.diagnostics.record(
+            "query_ended",
+            Details {
+                resource: p[0],
+                query: p[0],
+                address: addr,
+                length: 16,
+                generation: u64::from(seq),
+                ..Default::default()
+            },
+        );
         if matches!(q.kind, 1 | 5) {
             let slots = std::mem::take(&mut q.slots);
             match (&self.query_set, slots.is_empty()) {
                 (Some(set), false) => PENDING_RESOLVES.with(|l| {
                     l.borrow_mut().push(PendingResolve {
                         alive: q.alive.clone(),
+                        query_id: p[0],
                         memory: memory.clone(),
                         device: device.clone(),
                         set: set.clone(),
@@ -1323,6 +2003,7 @@ impl Resources {
     }
 }
 struct PendingResolve {
+    query_id: u32,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     memory: Memory,
     device: Device,
@@ -1378,12 +2059,33 @@ fn record_resolves(
     Some((layout, map))
 }
 fn map_resolves(layout: Vec<(PendingResolve, u64)>, map: wgpu::Buffer) {
+    let trace = DIAGNOSTICS.with(|r| r.borrow().clone());
+    let scheduled = trace.enabled().then(std::time::Instant::now);
     let mapped = map.clone();
     map.slice(..).map_async(MapMode::Read, move |status| {
+        let failed = status.is_err();
         let data = status
             .ok()
             .and_then(|()| mapped.slice(..).get_mapped_range().ok());
         for (r, at) in &layout {
+            trace.record(
+                if failed {
+                    "query_map_failed"
+                } else if !r.alive.load(Ordering::Acquire) {
+                    "query_map_invalidated"
+                } else {
+                    "query_map_complete"
+                },
+                Details {
+                    resource: r.query_id,
+                    query: r.query_id,
+                    address: r.addr,
+                    length: 16,
+                    generation: u64::from(r.seq),
+                    age_us: super::diagnostics::age_us(scheduled),
+                    ..Default::default()
+                },
+            );
             let visible = data.as_ref().is_some_and(|d| {
                 d[*at as usize..*at as usize + r.count as usize * 8]
                     .chunks_exact(8)
@@ -1401,9 +2103,7 @@ fn map_resolves(layout: Vec<(PendingResolve, u64)>, map: wgpu::Buffer) {
         mapped.unmap();
     });
 }
-fn word_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
+
 fn read_buffer(device: &Device, size: u64) -> wgpu::Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some("worker readback"),
@@ -1505,6 +2205,14 @@ fn query_store(memory: &Memory, addr: u64, result: u64, seq: u32) {
     };
     if let Err(error) = store() {
         crate::emit(&format!("[gpu] query completion: {error:#}"));
+    }
+}
+
+fn observed_readback_flag(trace: &Recorder, memory: &Memory, flag: u64) -> u32 {
+    if trace.enabled() && flag != 0 {
+        memory.load(flag).unwrap_or(u32::MAX)
+    } else {
+        0
     }
 }
 

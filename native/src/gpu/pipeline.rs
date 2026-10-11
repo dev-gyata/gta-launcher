@@ -7,7 +7,7 @@ use super::{
     state::{self, DrawState},
 };
 use crate::{engine::RunConfig, memory::Memory};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rustc_hash::FxHashMap as HashMap;
 use std::{
     num::NonZeroU64,
@@ -134,10 +134,13 @@ pub struct DrawEngine {
     bgs: HashMap<Vec<u64>, BindGroup>,
     ring: UniformRing,
     zero: Buffer,
+    // Simulator fallback is synchronous: reuse only after mapping has finished and been unmapped.
+    indirect_readback: Option<Buffer>,
     sampler: Sampler,
     cmp_sampler: Sampler,
     dummy: HashMap<String, TextureView>,
     compute_variants: HashMap<(u32, Vec<Option<TextureFormat>>), Arc<Program>>,
+    sampling_variants: HashMap<(usize, Vec<u32>), Arc<Program>>,
     proxies: super::proxies::Proxies,
     /// The render pass draws are recorded into, kept open while the targets stay the same (site/wgpu_worker.js keeps
     /// its pass the same way). A pass per draw loads and stores every attachment each time: on a tile-based GPU that
@@ -146,6 +149,156 @@ pub struct DrawEngine {
 }
 /// Render targets, depth-stencil target (with its read-only flags) and whether the occlusion query set existed.
 type PassKey = ([[u32; 4]; 8], [u32; 5], bool);
+
+// Resolve the immediate-context draw packet before shader/layout setup.
+fn resolve_indirect_draw(
+    packet: &[u32],
+    arguments: &wgpu::Buffer,
+    device: &Device,
+    queue: &Queue,
+    encoder: &mut Option<CommandEncoder>,
+    staging: &mut Option<Buffer>,
+) -> Result<Vec<u32>> {
+    ensure!(packet.len() >= 3, "short indirect draw packet");
+    let indexed = packet[0] == 4;
+    let size = if indexed { 20 } else { 16 };
+    let offset = u64::from(packet[2]);
+    ensure!(
+        offset % 4 == 0 && offset + size <= arguments.size(),
+        "indirect draw arguments exceed buffer or are misaligned"
+    );
+    let readback = staging.get_or_insert_with(|| {
+        device.create_buffer(&BufferDescriptor {
+            label: Some("emulated indirect draw arguments"),
+            size: 20,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    });
+    encoder
+        .get_or_insert_with(|| device.create_command_encoder(&Default::default()))
+        .copy_buffer_to_buffer(arguments, offset, readback, 0, size);
+    // Read the submitted GPU contents, including preceding compute/counter copies, rather than a CPU shadow.
+    super::resources::flush(queue, encoder);
+    let data = super::resources::map_read(device, readback)?;
+    let words = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect::<Vec<_>>();
+    Ok(vec![
+        if indexed { 3 } else { 2 },
+        words[0],
+        words[1],
+        words[2],
+        if indexed { words[3] } else { 0 },
+        words[if indexed { 4 } else { 3 }],
+    ])
+}
+
+fn fold_base_vertex(reads_vertex_id: bool, base_vertex_supported: bool) -> bool {
+    reads_vertex_id || !base_vertex_supported
+}
+
+fn folded_binding_offset(
+    binding_offset: u32,
+    shift: i64,
+    base_vertex_supported: bool,
+) -> Result<u64> {
+    let offset = i64::from(binding_offset) + shift;
+    ensure!(
+        offset >= 0 || base_vertex_supported,
+        "this GPU lacks native base-vertex drawing and this draw requires a negative vertex-buffer \
+         binding offset ({offset} bytes); it cannot be emulated safely"
+    );
+    Ok(offset.max(0) as u64)
+}
+
+fn point_sampling_variant(program: &Program, unfilterable: &[u32]) -> Program {
+    let mut variant = program.clone();
+    static DECLARATIONS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SAMPLES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let declarations = DECLARATIONS.get_or_init(|| {
+        regex::Regex::new(r"@group\((\d+)u?\)\s*@binding\((\d+)u?\)\s*var\s+(\w+)\s*:").unwrap()
+    });
+    let samples = SAMPLES.get_or_init(|| {
+        regex::Regex::new(r"\b(textureSample\w*|textureGather(?:Compare)?)\s*\(").unwrap()
+    });
+    let names = declarations
+        .captures_iter(&program.text)
+        .map(|capture| {
+            (
+                capture[3].to_string(),
+                (
+                    capture[1].parse::<u32>().unwrap(),
+                    capture[2].parse::<u32>().unwrap(),
+                ),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut samplers = Vec::new();
+    for sample in samples.captures_iter(&program.text) {
+        let start = sample.get(0).unwrap().end();
+        let mut arguments = Vec::new();
+        let mut argument_start = start;
+        let mut nesting = 0;
+        // Gather's optional component can itself be a constant expression with nested calls/commas.
+        // Split only top-level arguments; textureSample/GatherCompare start with texture, sampler.
+        for (relative, character) in program.text[start..].char_indices() {
+            let at = start + relative;
+            match character {
+                '(' | '[' => nesting += 1,
+                ')' if nesting == 0 => {
+                    arguments.push(program.text[argument_start..at].trim());
+                    break;
+                }
+                ')' | ']' => nesting -= 1,
+                ',' if nesting == 0 => {
+                    arguments.push(program.text[argument_start..at].trim());
+                    argument_start = at + 1;
+                    if arguments.len() == 3 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let first = if &sample[1] == "textureGather"
+            && arguments
+                .first()
+                .is_some_and(|argument| !names.contains_key(*argument))
+        {
+            1
+        } else {
+            0
+        };
+        let (Some(texture_name), Some(sampler_name)) =
+            (arguments.get(first), arguments.get(first + 1))
+        else {
+            continue;
+        };
+        if let Some(texture) = names.get(*texture_name)
+            && unfilterable.contains(&texture.1)
+            && let Some(sampler) = names.get(*sampler_name)
+        {
+            samplers.push(*sampler);
+        }
+    }
+    for binding in &mut variant.bindings {
+        if binding.kind == "texture" && unfilterable.contains(&binding.binding) {
+            binding.sample = TextureSampleType::Float { filterable: false };
+        } else if binding.kind == "sampler" && samplers.contains(&(binding.group, binding.binding))
+        {
+            binding.kind = "sampler-nonfiltering".into();
+        }
+    }
+    variant
+        .label
+        .push_str(&format!("/point-float32:{unfilterable:?}"));
+    variant
+}
+
 fn entry(b: &Binding, stage: usize) -> BindGroupLayoutEntry {
     let ty = match b.kind.as_str() {
         "uniform" => BindingType::Buffer {
@@ -167,6 +320,7 @@ fn entry(b: &Binding, stage: usize) -> BindGroupLayoutEntry {
                 SamplerBindingType::Filtering
             })
         }
+        "sampler-nonfiltering" => BindingType::Sampler(SamplerBindingType::NonFiltering),
         "storage-texture" => BindingType::StorageTexture {
             access: if b.ty.contains("read_write") {
                 StorageTextureAccess::ReadWrite
@@ -221,6 +375,7 @@ impl DrawEngine {
                 usage: BufferUsages::STORAGE | BufferUsages::VERTEX | BufferUsages::UNIFORM,
                 mapped_at_creation: false,
             }),
+            indirect_readback: None,
             sampler: d.create_sampler(&SamplerDescriptor {
                 label: Some("unbound sampler"),
                 ..Default::default()
@@ -231,6 +386,7 @@ impl DrawEngine {
             }),
             dummy: HashMap::default(),
             compute_variants: HashMap::default(),
+            sampling_variants: HashMap::default(),
             open: None,
             proxies: super::proxies::Proxies::new(),
         })
@@ -304,6 +460,59 @@ impl DrawEngine {
             s.program = self.sources.load(&s.hash, d, q)?.map(Arc::new);
         }
         Ok(s.program.clone())
+    }
+    fn specialize_sampling(
+        &mut self,
+        program: Arc<Program>,
+        stage: usize,
+        resources: &Resources,
+        device: &Device,
+    ) -> Arc<Program> {
+        if device.features().contains(Features::FLOAT32_FILTERABLE) {
+            return program;
+        }
+        let unfilterable = program
+            .bindings
+            .iter()
+            .filter_map(|binding| {
+                if binding.kind != "texture"
+                    || binding.sample != (TextureSampleType::Float { filterable: true })
+                    || binding.ms
+                {
+                    return None;
+                }
+                let slot = binding.binding.checked_sub(32)? as usize;
+                let id = self.state.srv[stage].get(slot)?;
+                let view = resources.views.get(id)?;
+                if matches!(
+                    view.format,
+                    TextureFormat::R32Float | TextureFormat::Rg32Float | TextureFormat::Rgba32Float
+                ) || formats::is_depth(view.format)
+                {
+                    Some(binding.binding)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if unfilterable.is_empty() {
+            return program;
+        }
+        let key = (Arc::as_ptr(&program) as usize, unfilterable.clone());
+        self.sampling_variants.entry(key).or_insert_with(|| {
+            let variant = point_sampling_variant(&program, &unfilterable);
+            for binding in &variant.bindings {
+                if binding.kind == "sampler-nonfiltering" {
+                    let slot = binding.binding.saturating_sub(16) as usize;
+                    if let Some(id) = self.state.smp[stage].get(slot)
+                        && let Some(state) = resources.states.get(id)
+                        && state.words[0] & 0x7f != 0 {
+                        crate::emit(&format!("[gpu] float32 sampling fallback {} s{slot}: requested linear filtering approximated with nearest (FLOAT32_FILTERABLE unavailable)", program.label));
+                    }
+                }
+            }
+            Arc::new(variant)
+        }).clone()
     }
     fn dummy_view(&mut self, b: &Binding, d: &Device) -> TextureView {
         let key = format!("{:?}/{:?}/{}", b.dim, b.sample, b.ms);
@@ -416,7 +625,7 @@ impl DrawEngine {
                         owned.push(Owned::Buffer(buf, 0, pack.size as u64));
                     }
                 }
-                "sampler" | "sampler-comparison" => {
+                "sampler" | "sampler-comparison" | "sampler-nonfiltering" => {
                     let id = self.state.smp[stage][b.binding.saturating_sub(16) as usize];
                     key.push(id as u64);
                     let cmp = b.kind == "sampler-comparison";
@@ -424,7 +633,13 @@ impl DrawEngine {
                         .states
                         .get(&id)
                         .filter(|s| (s.words[0] & 128 != 0) == cmp)
-                        .and_then(|s| s.sampler.clone())
+                        .and_then(|s| {
+                            if b.kind == "sampler-nonfiltering" {
+                                s.nonfiltering_sampler.clone()
+                            } else {
+                                s.sampler.clone()
+                            }
+                        })
                         .unwrap_or_else(|| {
                             if cmp {
                                 self.cmp_sampler.clone()
@@ -554,6 +769,18 @@ impl DrawEngine {
         q: &Queue,
         e: &mut Option<CommandEncoder>,
     ) -> Result<()> {
+        let resolved;
+        let p = if p[0] >= 4 && (!r.indirect_execution || !r.base_vertex_supported) {
+            let Some(arguments) = r.buffers.get(&p[1]).map(|b| b.gpu.clone()) else {
+                self.skipped += 1;
+                return Ok(());
+            };
+            self.end_pass(q);
+            resolved = resolve_indirect_draw(p, &arguments, d, q, e, &mut self.indirect_readback)?;
+            resolved.as_slice()
+        } else {
+            p
+        };
         let Some(v) = self.program(self.state.shader[0], d, q)? else {
             self.skipped += 1;
             return Ok(());
@@ -563,6 +790,8 @@ impl DrawEngine {
             self.skipped += 1;
             return Ok(());
         }
+        let v = self.specialize_sampling(v, 0, r, d);
+        let pixel = pixel.map(|program| self.specialize_sampling(program, 1, r, d));
         let Some(vs) = self.shaders.get(&self.state.shader[0]) else {
             return Ok(());
         };
@@ -624,6 +853,11 @@ impl DrawEngine {
             samples,
         ];
         key.extend(self.state.vb.iter().map(|v| v[1]));
+        key.extend(v.label.bytes().map(u32::from));
+        key.push(u32::MAX);
+        if let Some(pixel) = &pixel {
+            key.extend(pixel.label.bytes().map(u32::from));
+        }
         key.extend(
             format!("{formats_list:?}/{:?}", depth.map(|t| t.format))
                 .bytes()
@@ -914,8 +1148,10 @@ impl DrawEngine {
         let indexed = p[0] == 4 || (p[0] < 4 && p[0] & 1 != 0);
         let mut count = p[1];
         let mut inst = p[2];
-        let first = if indexed || v.vid { 0 } else { p[3] };
-        let firstinst = if v.iid { 0 } else { p[5] };
+        let fold_vertex = fold_base_vertex(v.vid, r.base_vertex_supported);
+        let fold_instance = v.iid || !r.base_vertex_supported;
+        let first = if indexed || fold_vertex { 0 } else { p[3] };
+        let firstinst = if fold_instance { 0 } else { p[5] };
         let mut vertex = Vec::new();
         for i in 0..pl.attrs.len() {
             let vb = self.state.vb[i];
@@ -926,8 +1162,12 @@ impl DrawEngine {
                 .map(|b| b.gpu.clone())
                 .unwrap_or_else(|| self.zero.clone());
             let shift = if pl.steps[i] == VertexStepMode::Instance {
-                if v.iid { p[5] as i64 * vb[1] as i64 } else { 0 }
-            } else if v.vid {
+                if fold_instance {
+                    p[5] as i64 * vb[1] as i64
+                } else {
+                    0
+                }
+            } else if fold_vertex {
                 (if indexed {
                     p[4] as i32 as i64
                 } else {
@@ -936,7 +1176,7 @@ impl DrawEngine {
             } else {
                 0
             };
-            let off = (vb[2] as i64 + shift).max(0) as u64;
+            let off = folded_binding_offset(vb[2], shift, r.base_vertex_supported)?;
             let available = buf.size().saturating_sub(off);
             let last = pl.attrs[i]
                 .iter()
@@ -1126,7 +1366,7 @@ impl DrawEngine {
         } else if indexed {
             pass.draw_indexed(
                 p[3]..p[3] + count,
-                if v.vid { 0 } else { p[4] as i32 },
+                if fold_vertex { 0 } else { p[4] as i32 },
                 firstinst..firstinst + inst,
             );
         } else {
@@ -1217,6 +1457,7 @@ impl DrawEngine {
         q: &Queue,
         e: &mut Option<CommandEncoder>,
     ) -> Result<()> {
+        let prog = self.specialize_sampling(prog, 2, r, d);
         let key = prog.label.clone()
             + &prog.text.len().to_string()
             + &format!("{:p}", Arc::as_ptr(&prog));
@@ -1273,5 +1514,390 @@ impl DrawEngine {
         }
         self.dispatches += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn gather_component_expressions_do_not_hide_the_texture_sampler_pair() {
+        for component in ["0i", "i32(0u)", "select(0i, 1i, true)", "component"] {
+            let text = format!(
+                "const component = 0i; @group(0) @binding(22) var s6: sampler; @group(0) @binding(38) var t6: texture_2d<f32>; @compute @workgroup_size(1) fn main() {{ _ = textureGather({component}, t6, s6, vec2f(0.5)); }}"
+            );
+            let module = naga::front::wgsl::parse_str(&text).unwrap();
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+            let program = Program {
+                bindings: shaders::parse(&text).0,
+                text,
+                label: "gather component expression".into(),
+                outputs: vec![],
+                pack: None,
+                consts: None,
+                vid: false,
+                iid: false,
+            };
+            let variant = point_sampling_variant(&program, &[38]);
+            assert_eq!(
+                variant.bindings[0].kind, "sampler-nonfiltering",
+                "component: {component}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn float32_gather_with_component_and_depth_gather_compare_validate_on_metal() {
+        let text = "@group(0) @binding(22) var s6: sampler; @group(0) @binding(23) var c7: sampler_comparison; @group(0) @binding(38) var t6: texture_2d<f32>; @group(0) @binding(39) var t7: texture_depth_2d; @compute @workgroup_size(1) fn main() { _ = textureGather(0i, t6, s6, vec2f(0.5)); _ = textureGatherCompare(t7, c7, vec2f(0.5), 0.5); }";
+        let original = Program {
+            text: text.into(),
+            label: "float32 gather regression".into(),
+            bindings: shaders::parse(text).0,
+            outputs: vec![],
+            pack: None,
+            consts: None,
+            vid: false,
+            iid: false,
+        };
+        let program = point_sampling_variant(&original, &[38]);
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let entries = program
+            .bindings
+            .iter()
+            .map(|binding| entry(binding, 2))
+            .collect::<Vec<_>>();
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(program.text.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let _pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let texture = |format| {
+            device
+                .create_texture(&TextureDescriptor {
+                    label: None,
+                    size: Extent3d {
+                        width: 2,
+                        height: 2,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let float = texture(TextureFormat::R32Float);
+        let depth = texture(TextureFormat::Depth32Float);
+        let nearest = device.create_sampler(&Default::default());
+        let comparison = device.create_sampler(&SamplerDescriptor {
+            compare: Some(CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let _bindings = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 22,
+                    resource: BindingResource::Sampler(&nearest),
+                },
+                BindGroupEntry {
+                    binding: 23,
+                    resource: BindingResource::Sampler(&comparison),
+                },
+                BindGroupEntry {
+                    binding: 38,
+                    resource: BindingResource::TextureView(&float),
+                },
+                BindGroupEntry {
+                    binding: 39,
+                    resource: BindingResource::TextureView(&depth),
+                },
+            ],
+        });
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "float32 gather pipeline failed: {error:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn float32_sampling_retains_linear_filtering_for_unrelated_color_texture() {
+        let text = "@group(0) @binding(16) var depthSampler: sampler; @group(0) @binding(17) var colorSampler: sampler; @group(0) @binding(32) var depth: texture_2d<f32>; @group(0) @binding(33) var color: texture_2d<f32>; @group(0) @binding(34) var loadOnly: texture_2d<f32>; @compute @workgroup_size(1) fn main() { _ = textureSampleLevel(depth, depthSampler, vec2f(0.5), 0.0); _ = textureSampleLevel(color, colorSampler, vec2f(0.5), 0.0); _ = textureLoad(loadOnly, vec2i(0), 0); }";
+        let original = Program {
+            text: text.into(),
+            label: "sampling regression".into(),
+            bindings: shaders::parse(text).0,
+            outputs: vec![],
+            pack: None,
+            consts: None,
+            vid: false,
+            iid: false,
+        };
+        let program = point_sampling_variant(&original, &[32, 34]);
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let entries = program
+            .bindings
+            .iter()
+            .map(|binding| entry(binding, 2))
+            .collect::<Vec<_>>();
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: None,
+            source: ShaderSource::Wgsl(program.text.clone().into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let _pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let texture = |format| {
+            device
+                .create_texture(&TextureDescriptor {
+                    label: None,
+                    size: Extent3d {
+                        width: 2,
+                        height: 2,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let depth = texture(TextureFormat::R32Float);
+        let color = texture(TextureFormat::Rgba8Unorm);
+        let load_only = texture(TextureFormat::Rgba32Float);
+        let mut config = wasmtime::Config::new();
+        config.wasm_threads(true).shared_memory(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let memory = Memory(
+            wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap(),
+        );
+        let mut resources = Resources::new(&device, &queue, false);
+        let words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, 32.0f32.to_bits()];
+        let mut command = vec![7, 3];
+        command.extend(words);
+        resources
+            .execute(16, &command, &memory, &device, &queue, &mut None)
+            .unwrap();
+        let nearest = resources.states[&7].nonfiltering_sampler.clone().unwrap();
+        let linear = resources.states[&7].sampler.clone().unwrap();
+        for (id, dxgi) in [(1, 41), (3, 2)] {
+            resources
+                .execute(
+                    3,
+                    &[id, 2, 2, 2, 1, 1, 1, dxgi, formats::BIND_SRV, 1],
+                    &memory,
+                    &device,
+                    &queue,
+                    &mut None,
+                )
+                .unwrap();
+            resources
+                .execute(
+                    17,
+                    &[id + 1, 0, id, dxgi, 4, 0, 1, 0, 1],
+                    &memory,
+                    &device,
+                    &queue,
+                    &mut None,
+                )
+                .unwrap();
+        }
+        let run_config = serde_json::from_value(serde_json::json!({ "build_dir": "/unused", "cache_dir": "/unused", "support_dir": "/unused", "data": {} })).unwrap();
+        let mut draws = DrawEngine::new(&device, &queue, &run_config).unwrap();
+        draws.state.srv[2][0] = 2;
+        draws.state.srv[2][2] = 4;
+        draws.state.smp[2][0] = 7;
+        let source = Arc::new(original);
+        let specialized = draws.specialize_sampling(source.clone(), 2, &resources, &device);
+        assert!(Arc::ptr_eq(
+            &specialized,
+            &draws.specialize_sampling(source, 2, &resources, &device)
+        ));
+        assert_eq!(specialized.label, program.label);
+        assert_eq!(specialized.bindings[0].kind, "sampler-nonfiltering");
+        assert_eq!(specialized.bindings[1].kind, "sampler");
+        command[2] = 0;
+        resources
+            .execute(16, &command, &memory, &device, &queue, &mut None)
+            .unwrap();
+        assert_eq!(
+            resources.states[&7].nonfiltering_sampler,
+            resources.states[&7].sampler
+        );
+        let _bindings = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 16,
+                    resource: BindingResource::Sampler(&nearest),
+                },
+                BindGroupEntry {
+                    binding: 17,
+                    resource: BindingResource::Sampler(&linear),
+                },
+                BindGroupEntry {
+                    binding: 32,
+                    resource: BindingResource::TextureView(&depth),
+                },
+                BindGroupEntry {
+                    binding: 33,
+                    resource: BindingResource::TextureView(&color),
+                },
+                BindGroupEntry {
+                    binding: 34,
+                    resource: BindingResource::TextureView(&load_only),
+                },
+            ],
+        });
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "float32 sampling layout failed: {error:?}");
+    }
+
+    #[test]
+    fn unsupported_base_vertex_is_folded_even_without_vertex_id() {
+        assert!(fold_base_vertex(false, false));
+        assert!(!fold_base_vertex(false, true));
+        assert!(fold_base_vertex(true, true));
+    }
+
+    #[test]
+    fn unsupported_negative_base_vertex_rejects_an_unrepresentable_binding_offset() {
+        // base=-2 with indices [2,3,4] requires vertices [0,1,2]. Clamping a -32-byte
+        // binding offset to zero would instead fetch vertices [2,3,4].
+        assert!(folded_binding_offset(0, -32, false).is_err());
+        assert_eq!(folded_binding_offset(48, -32, false).unwrap(), 16);
+        assert_eq!(folded_binding_offset(0, 32, false).unwrap(), 32);
+        // Keep the pre-existing vertex-ID folding policy on devices with native base-vertex support.
+        assert_eq!(folded_binding_offset(0, -32, true).unwrap(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn indirect_fallback_reads_pending_gpu_writes_and_preserves_draw_arguments() {
+        let instance = Instance::new(InstanceDescriptor {
+            backends: Backends::METAL,
+            ..InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut staging = None;
+        for (kind, words, expected) in [
+            (
+                4,
+                vec![12u32, 3, 5, (-2i32) as u32, 9],
+                vec![3, 12, 3, 5, (-2i32) as u32, 9],
+            ),
+            (5, vec![6u32, 4, 2, 3], vec![2, 6, 4, 2, 0, 3]),
+        ] {
+            let scope = device.push_error_scope(ErrorFilter::Validation);
+            let arguments = device.create_buffer(&BufferDescriptor {
+                label: Some("GPU generated arguments without hardware indirect usage"),
+                size: 32,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let writes = words
+                .iter()
+                .enumerate()
+                .map(|(i, word)| format!("args[{}] = {word}u;", i + 1))
+                .collect::<String>();
+            let module = device.create_shader_module(ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(format!("@group(0) @binding(0) var<storage, read_write> args: array<u32>; @compute @workgroup_size(1) fn main() {{ {writes} }}").into()),
+            });
+            let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let bindings = device.create_bind_group(&BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: arguments.as_entire_binding(),
+                }],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bindings, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            let packet = resolve_indirect_draw(
+                &[kind, 123, 4, 0, 0, 0],
+                &arguments,
+                &device,
+                &queue,
+                &mut Some(encoder),
+                &mut staging,
+            )
+            .unwrap();
+            assert_eq!(packet, expected);
+            assert_eq!(staging.as_ref().unwrap().size(), 20);
+            assert!(pollster::block_on(scope.pop()).is_none());
+        }
     }
 }

@@ -340,7 +340,7 @@ class _LauncherPageState extends State<LauncherPage> {
     }
   }
 
-  Future<void> _start() async {
+  Future<void> _start({bool openGame = true}) async {
     if (_busy || _running || !_canStart) return;
     final port = int.tryParse(_portController.text);
     if (port == null || port < 1 || port > 65535) {
@@ -417,7 +417,10 @@ class _LauncherPageState extends State<LauncherPage> {
         unawaited(_refreshCache());
       }
     }
-    if (playUrl != null && _active(generation) && !cancellation.cancelled) {
+    if (openGame &&
+        playUrl != null &&
+        _active(generation) &&
+        !cancellation.cancelled) {
       unawaited(_play(playUrl));
     }
   }
@@ -514,21 +517,39 @@ class _LauncherPageState extends State<LauncherPage> {
   }
 
   Future<void> _playNatively() async {
-    // the server's own address: the runtime fetches the engine and reads the data from it
+    final localMirror = _sourceKind == SourceKind.local ? _pickedPath : null;
+    final direct =
+        localMirror != null &&
+        File('${nativeBuildDir(localMirror)}/game.wasm').existsSync();
+    if (!_running && !direct) {
+      await _start(openGame: false);
+      if (!mounted || !_running) return;
+    }
+    // The runtime fetches the engine and data from the prepared source server.
     final server = _running ? _server?.url : null;
-    final mirror = server == null ? _pickedPath : null;
-    if (mirror != null && !File('${nativeBuildDir(mirror)}/game.wasm').existsSync()) {
-      setState(() => _error = 'This folder has no ${buildPath.substring(1)}/game.wasm.');
+    final mirror = server == null ? localMirror : null;
+    if (mirror != null &&
+        !File('${nativeBuildDir(mirror)}/game.wasm').existsSync()) {
+      setState(
+        () =>
+            _error = 'This folder has no ${buildPath.substring(1)}/game.wasm.',
+      );
       return;
     }
+    final generation = _generation;
     final support = (await getApplicationSupportDirectory()).path;
-    if (!mounted) return;
+    if (!mounted || !_active(generation) || (server != null && !_running)) {
+      return;
+    }
     _appendLog('Starting the native runtime from ${server ?? mirror}');
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => NativeGamePage(
           mirror: mirror,
-          serverUrl: server?.replace(path: '', query: '').toString().replaceFirst(RegExp(r'[/?]+$'), ''),
+          serverUrl: server
+              ?.replace(path: '', query: '')
+              .toString()
+              .replaceFirst(RegExp(r'[/?]+$'), ''),
           cacheDir: '$support/native/cache',
           supportDir: '$support/native/game',
           options: _gameOptions,
@@ -897,17 +918,29 @@ class _LauncherPageState extends State<LauncherPage> {
                             icon: const Icon(Icons.play_arrow),
                             label: const Text('Start'),
                           ),
-                        // The native runtime (experimental; game views exist on macOS and Android): from the running
+                        // The native runtime: from the running
                         // server whatever the source is, or straight from a mirror folder without starting it.
-                        if ((Platform.isMacOS || Platform.isAndroid) && NativeRuntime.isBundled && !_starting)
+                        if ((Platform.isMacOS ||
+                                Platform.isAndroid ||
+                                Platform.isIOS) &&
+                            NativeRuntime.isBundled &&
+                            !_starting)
                           Tooltip(
-                            message: 'Runs the game outside a browser, with the native runtime. Experimental.',
+                            message:
+                                'Runs the game outside a browser, with the native runtime. Experimental.',
                             child: OutlinedButton.icon(
-                              onPressed: _busy || (!_running && (_sourceKind != SourceKind.local || _pickedPath == null))
+                              onPressed: _busy || (!_running && !_canStart)
                                   ? null
                                   : _playNatively,
                               icon: const Icon(Icons.memory),
-                              label: const Text('Play natively'),
+                              label: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text('Play natively'),
+                                  SizedBox(width: 8),
+                                  Badge(label: Text('Experimental')),
+                                ],
+                              ),
                             ),
                           ),
                       ],
@@ -927,8 +960,8 @@ class _LauncherPageState extends State<LauncherPage> {
                     Text(
                       _useInApp
                           ? Platform.isIOS
-                                ? 'The game opens in this window. It needs iOS/iPadOS 26 and about 8 GB of memory (an M-series iPad); '
-                                      'iPhones may run out of memory.'
+                                ? 'Play natively supports iOS 18+ and requires JIT enabled for the sideloaded app. '
+                                      'Browser play needs WebGPU (iOS/iPadOS 26+). Both need plenty of memory; world loading on iPhones is not guaranteed.'
                                 : 'The game opens in this window. If it does not run, use Open in browser with Chrome or Edge.'
                           : Platform.isAndroid
                           ? 'The game opens in Chrome. It needs WebGPU and plenty of memory.'

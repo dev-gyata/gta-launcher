@@ -15,7 +15,7 @@ Mac), so the game's loading screen and then the world render natively.
 
 Done when, on this Mac (Apple Silicon):
 
-1. `PG_MODE=sandbox PG_SHOT_DIR=<dir> PG_RUN_SECONDS=<n> cargo run --release --bin pg-run -- /Users/airdev/Downloads/playgta5-offline/mirror/playgta5.com`
+1. `PG_MODE=sandbox PG_SHOT_DIR=<dir> PG_RUN_SECONDS=<n> cargo run --release --bin pg-run -- <GAME_MIRROR_PATH>`
    reaches the world (Sandbox Mode on the GTA V map) and writes PNG screenshots of presented frames that show the world
    rendered correctly (sky, terrain, buildings, the player; correct colours, no missing or garbage textures).
 2. `pg-run --window …` (or `PG_WINDOW=1`) shows the game in a window at the same time.

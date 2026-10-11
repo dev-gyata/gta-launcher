@@ -14,8 +14,77 @@ static LOG: Mutex<Option<(LogFn, usize)>> = Mutex::new(None);
 static RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
 static STARTER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static STARTING: AtomicBool = AtomicBool::new(false);
+static START_PEAK_MB: AtomicU64 = AtomicU64::new(0);
+struct LoadingSampler {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl LoadingSampler {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("pg-loading-memory".into())
+            .spawn(move || {
+                let mut ticks = 0u64;
+                while !flag.load(Ordering::Acquire) {
+                    if ticks.is_multiple_of(30) {
+                        let current = crate::footprint_mb();
+                        START_PEAK_MB.fetch_max(current, Ordering::Relaxed);
+                        emit(&format!(
+                            "[status] compiling footprint={current} MB sampled_peak={} MB",
+                            START_PEAK_MB.load(Ordering::Relaxed)
+                        ));
+                    }
+                    ticks += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            })
+            .ok();
+        Self { stop, worker }
+    }
+}
+impl Drop for LoadingSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 static START_ERROR: Mutex<String> = Mutex::new(String::new());
 static STATUS: Mutex<Option<CString>> = Mutex::new(None);
+static APP_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static AUDIO_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static VIEW_FOCUSED: AtomicBool = AtomicBool::new(true);
+static ACTIVITY: Mutex<()> = Mutex::new(());
+fn activity_state(
+    crashed: bool,
+    app_suspended: bool,
+    audio_suspended: bool,
+    view_focused: bool,
+) -> (bool, bool, bool) {
+    let suspended = crashed || app_suspended;
+    (
+        suspended,
+        suspended || audio_suspended,
+        !suspended && view_focused,
+    )
+}
+pub(crate) fn apply_activity(r: &Runtime) {
+    // Host publication and FFI lifecycle changes must not apply snapshots out of order.
+    let _activity = ACTIVITY.lock().unwrap();
+    let (suspended, audio_suspended, focused) = activity_state(
+        r.crashed.load(Ordering::Acquire),
+        APP_SUSPENDED.load(Ordering::Acquire),
+        AUDIO_SUSPENDED.load(Ordering::Acquire),
+        VIEW_FOCUSED.load(Ordering::Acquire),
+    );
+    crate::gpu::set_suspended(suspended);
+    r.audio.set_suspended(audio_suspended);
+    r.pad.set_focused(focused);
+    let _ = with_runtime_input(r, |i, m, b| i.focus(m, b, focused));
+}
 pub fn emit(line: &str) {
     eprintln!("{line}");
     // Unregistration waits until every native callback invocation has returned.
@@ -53,6 +122,7 @@ pub unsafe extern "C" fn pg_start(json: *const c_char) -> i32 {
         )?)
     })();
     START_MODE_CHOICE.store(0, Ordering::Release); // a new run: no choice yet
+    *INPUT.lock().unwrap() = None;
     let config = match parsed {
         Ok(c) => c,
         Err(e) => {
@@ -62,13 +132,23 @@ pub unsafe extern "C" fn pg_start(json: *const c_char) -> i32 {
         }
     };
     START_ERROR.lock().unwrap().clear();
+    START_PEAK_MB.store(crate::footprint_mb(), Ordering::Relaxed);
     match std::thread::Builder::new()
         .name("pg-compile".into())
         .spawn(move || {
             let run = (|| -> anyhow::Result<()> {
-                let r = Runtime::prepare(config)?;
+                let sampler = LoadingSampler::start();
+                let prepared = Runtime::prepare(config);
+                drop(sampler);
+                let r = prepared?;
+                r.status.lock().unwrap().peak_footprint_mb = START_PEAK_MB
+                    .load(Ordering::Relaxed)
+                    .max(crate::footprint_mb());
+                apply_activity(&r);
                 r.launch()?;
-                *RUNTIME.lock().unwrap() = Some(r);
+                let mut current = RUNTIME.lock().unwrap();
+                apply_activity(&r);
+                *current = Some(r);
                 Ok(())
             })();
             if let Err(e) = run {
@@ -120,10 +200,16 @@ pub extern "C" fn pg_status() -> *const c_char {
         let mut s = r.status.lock().unwrap().clone();
         s.heap_mb = r.memory.0.data_size() as u64 / 1048576;
         s.footprint_mb = crate::footprint_mb();
-        serde_json::to_string(&s).unwrap()
+        s.peak_footprint_mb = s.peak_footprint_mb.max(s.footprint_mb);
+        s.http_cache_bytes = r.data.backend.cache_bytes();
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["audio"] = serde_json::to_value(r.audio.status()).unwrap();
+        json["pad"] = serde_json::to_value(r.pad.status()).unwrap();
+        json["input_ready"] = (r.input_block.load(Ordering::Acquire) != 0).into();
+        json.to_string()
     } else {
         let err = START_ERROR.lock().unwrap().clone();
-        serde_json::json!({"state":if STARTING.load(Ordering::Acquire){"compiling"}else if !err.is_empty(){"crashed"}else{"stopped"},"fps":0,"heap_mb":0,"footprint_mb":crate::footprint_mb(),"crash":err}).to_string()
+        serde_json::json!({"state":if STARTING.load(Ordering::Acquire){"compiling"}else if !err.is_empty(){"crashed"}else{"stopped"},"fps":0,"heap_mb":0,"footprint_mb":crate::footprint_mb(),"peak_footprint_mb":START_PEAK_MB.load(Ordering::Relaxed),"crash":err}).to_string()
     };
     let mut status = STATUS.lock().unwrap();
     *status = Some(CString::new(json).unwrap());
@@ -138,6 +224,8 @@ pub unsafe extern "C" fn pg_attach_surface(handle: *mut c_void, width: u32, heig
             if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
                 let b = r.input_block.load(Ordering::Acquire);
                 if b != 0 {
+                    let (width, height) =
+                        crate::input::render_size(&r.config.args, Some((width, height)));
                     let _ = crate::input::resize(&r.memory, b, width, height);
                 }
             }
@@ -151,12 +239,21 @@ pub unsafe extern "C" fn pg_attach_surface(handle: *mut c_void, width: u32, heig
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_set_suspended(value: bool) {
+    APP_SUSPENDED.store(value, Ordering::Release);
     crate::gpu::set_suspended(value);
     if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
-        let block = r.input_block.load(Ordering::Acquire);
-        if block != 0 {
-            let _ = r.memory.store(block + 280, u32::from(!value));
+        apply_activity(r);
+        if value {
+            r.trim_requested.store(true, Ordering::Release);
         }
+    }
+}
+
+/// Request expendable cache cleanup on the runtime worker. Never frees guest/GPU resources.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_trim_memory() {
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        r.trim_requested.store(true, Ordering::Release);
     }
 }
 
@@ -179,6 +276,17 @@ pub extern "C" fn pg_pending_log_lines() -> u64 {
 
 /// Keyboard and mouse state of the launcher's game view (site/homepage.html installInput).
 static INPUT: Mutex<Option<crate::input::WindowInput>> = Mutex::new(None);
+pub(crate) fn with_runtime_input(
+    r: &Runtime,
+    f: impl FnOnce(&mut crate::input::WindowInput, &crate::memory::Memory, u64) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let block = r.input_block.load(Ordering::Acquire);
+    if block == 0 {
+        return Ok(());
+    }
+    let mut input = INPUT.lock().unwrap();
+    f(input.get_or_insert_with(Default::default), &r.memory, block)
+}
 /// Runs `f` with the input state and the game's input block, once the game has published one.
 fn with_input(
     f: impl FnOnce(&mut crate::input::WindowInput, &crate::memory::Memory, u64) -> anyhow::Result<()>,
@@ -243,7 +351,53 @@ pub extern "C" fn pg_set_pointer_locked(locked: bool) -> i32 {
 /// Focus of the game view; losing it releases every key and button.
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_set_focus(focused: bool) -> i32 {
-    with_input(|i, m, b| i.focus(m, b, focused))
+    VIEW_FOCUSED.store(focused, Ordering::Release);
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        apply_activity(r);
+        return if r.input_block.load(Ordering::Acquire) != 0 {
+            0
+        } else {
+            -1
+        };
+    }
+    -1
+}
+
+/// Normalized standard gamepad: stick axes -1..1 (+Y down), triggers 0..1, standard button bitmask.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_pad_state(
+    lx: f32,
+    ly: f32,
+    rx: f32,
+    ry: f32,
+    lt: f32,
+    rt: f32,
+    buttons: u32,
+) -> i32 {
+    let Some(r) = RUNTIME.lock().unwrap().clone() else {
+        return -1;
+    };
+    r.pad.set_state([lx, ly, rx, ry, lt, rt], buttons);
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_pad_release() {
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        r.pad.release();
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_audio_set_suspended(value: bool) {
+    AUDIO_SUSPENDED.store(value, Ordering::Release);
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        apply_activity(r);
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_audio_reopen() {
+    if let Some(r) = RUNTIME.lock().unwrap().as_ref() {
+        r.audio.request_reopen();
+    }
 }
 
 /// The surface is going away (Android destroys it when the app leaves the screen): the game stops presenting to it.
@@ -251,8 +405,6 @@ pub extern "C" fn pg_set_focus(focused: bool) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_detach_surface() {
     crate::gpu::detach_surface();
-    // The GPU thread takes the new (empty) surface request at its next present; presents are a frame apart.
-    std::thread::sleep(std::time::Duration::from_millis(100));
 }
 
 /// Android: the `ANativeWindow*` of a `android.view.Surface`, for pg_attach_surface (JNI has to make it; the
@@ -260,6 +412,40 @@ pub extern "C" fn pg_detach_surface() {
 #[cfg(target_os = "android")]
 mod android {
     use std::ffi::c_void;
+    use std::sync::Mutex;
+    static AUDIO_CONTEXT: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
+
+    /// The application context is held for the process lifetime, independently of Activity recreation.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_playgta5_playgta5_1launcher_NativeGameView_initializeAudio(
+        env: jni::JNIEnv,
+        _class: jni::objects::JClass,
+        context: jni::objects::JObject,
+    ) -> jni::sys::jboolean {
+        let mut held = AUDIO_CONTEXT.lock().unwrap();
+        if held.is_some() {
+            return jni::sys::JNI_TRUE;
+        }
+        let result = (|| -> anyhow::Result<()> {
+            let vm = env.get_java_vm()?;
+            let reference = env.new_global_ref(context)?;
+            unsafe {
+                ndk_context::initialize_android_context(
+                    vm.get_java_vm_pointer().cast(),
+                    reference.as_obj().as_raw().cast(),
+                );
+            }
+            *held = Some(reference);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => jni::sys::JNI_TRUE,
+            Err(e) => {
+                super::emit(&format!("[audio] Android context: {e:#}"));
+                jni::sys::JNI_FALSE
+            }
+        }
+    }
     #[link(name = "android")]
     unsafe extern "C" {
         fn ANativeWindow_fromSurface(env: *mut c_void, surface: *mut c_void) -> *mut c_void;
@@ -307,4 +493,31 @@ pub extern "C" fn pg_set_start_mode(mode: u32) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    #[test]
+    fn fatal_runtime_never_reactivates_audio_or_input_after_lifecycle_changes() {
+        assert_eq!(
+            activity_state(false, false, false, true),
+            (false, false, true)
+        );
+        for app in [false, true] {
+            for audio in [false, true] {
+                for focus in [false, true] {
+                    assert_eq!(activity_state(true, app, audio, focus), (true, true, false));
+                }
+            }
+        }
+        assert_eq!(
+            activity_state(false, false, false, false),
+            (false, false, false)
+        );
+        assert_eq!(
+            activity_state(false, false, true, true),
+            (false, true, true)
+        );
+    }
 }

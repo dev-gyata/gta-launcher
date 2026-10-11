@@ -240,21 +240,14 @@ pub fn dispatch(c: &mut Caller<'_, Host>, name: &str, args: &[Val]) -> Result<f6
             0.
         }
         "wasm_audio_publish_js" => {
-            crate::audio::publish(u(0), a[1] as u32);
+            if let Err(e) = r.audio.publish(m.clone(), u(0), a[1] as u32) {
+                crate::emit(&format!("[audio] {e:#}"));
+            }
             0.
         }
         "wasm_input_publish_js" => {
-            r.input_block.store(u(0), Ordering::Release);
-            let get = |prefix: &str, default: u32| {
-                r.config
-                    .args
-                    .iter()
-                    .rev()
-                    .find_map(|s| s.strip_prefix(prefix)?.parse().ok())
-                    .unwrap_or(default)
-            };
             let (width, height) =
-                crate::gpu::surface_size().unwrap_or((get("-width=", 1280), get("-height=", 720)));
+                crate::input::render_size(&r.config.args, crate::gpu::surface_size());
             // a choice made in the launcher before this point wins over the configured mode
             let chosen = crate::ffi::START_MODE_CHOICE.load(Ordering::Acquire);
             let mode = if chosen != 0 {
@@ -263,9 +256,8 @@ pub fn dispatch(c: &mut Caller<'_, Host>, name: &str, args: &[Val]) -> Result<f6
                 r.config.start_mode
             };
             crate::input::publish(&m, u(0), width, height, mode)?;
-            if crate::gpu::is_suspended() {
-                m.store(u(0) + 280, 0)?;
-            }
+            r.input_block.store(u(0), Ordering::Release);
+            crate::ffi::apply_activity(&r);
             0.
         }
         "wasm_module_int_js" => *r

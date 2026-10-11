@@ -21,6 +21,7 @@ class NativeGameView(context: Context, private val channel: MethodChannel) : Pla
     private var window = 0L
 
     init {
+        check(initializeAudio(context.applicationContext)) { "Native audio context could not be initialized" }
         // Keys go to Flutter, which forwards them to the game: the surface itself must not take the key focus.
         view.isFocusable = false
         view.isFocusableInTouchMode = false
@@ -79,5 +80,8 @@ class NativeGameView(context: Context, private val channel: MethodChannel) : Pla
 
         @JvmStatic
         external fun releaseWindow(window: Long)
+
+        @JvmStatic
+        external fun initializeAudio(context: Context): Boolean
     }
 }

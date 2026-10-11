@@ -3,7 +3,7 @@ You are implementing **piece 1 (runtime core)** of the native runtime described 
 
 Repository: this Flutter launcher. Work on the current branch `feat/native-runtime`. Create the Rust crate in `native/`.
 
-Goal: `cargo run --release --bin pg-run -- /Users/airdev/Downloads/playgta5-offline/mirror/playgta5.com` boots
+Goal: `cargo run --release --bin pg-run -- <GAME_MIRROR_PATH>` boots
 `b/8b0b5899ed/game.wasm` from that mirror (plain folder, disk back end) with wasmtime/Cranelift on this Mac (Apple Silicon),
 mounts the game archives, loads data, and reaches the engine's first GPU commands (the GPU ring head moves), with no traps
 and no unknown imports. GPU, audio and input are stubs in this piece, exactly as the spec says.
@@ -17,7 +17,7 @@ Rules:
 - Do not touch the Flutter app (`lib/`, `site/`, platform folders) in this piece, except adding `native/target/` to `.gitignore`
   if needed. Note: `.gitignore` has an uncommitted change by the user (adds `game-data`): keep it, do not commit it.
 - Commit in small steps on this branch with clear messages, ending each message with
-  `Co-Authored-By: Codex <noreply@openai.com>`. Do NOT push. Do not create PRs.
+  `Co-Authored-By: Codex <<CONTRIBUTOR_EMAIL>>`. Do NOT push. Do not create PRs.
 - Rust: `export PATH=/opt/homebrew/opt/rustup/bin:$PATH` (rustup, stable toolchain). Targets aarch64-apple-ios and
   aarch64-linux-android are installed; check they build (`cargo build --target …`, no game needed) at the end.
 - Unit tests as listed in the spec's "Testing" section (I/O protocol against a fake memory, errno mapping, heap growth,

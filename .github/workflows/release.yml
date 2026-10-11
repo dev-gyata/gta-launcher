@@ -287,7 +287,7 @@ jobs:
 
       # Signed with the debug key for now (sideloading); the torrent engine is desktop only and not built here.
       - name: Build Android release APK
-        run: flutter build apk --release
+        run: flutter build apk --release --target-platform android-arm64
 
       - name: Check the native game runtime is in the APK
         run: unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -q 'lib/arm64-v8a/libpg_runtime.so'
@@ -338,9 +338,7 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          mkdir -p .dart_tool/ipa/Payload
-          cp -R build/ios/iphoneos/Runner.app .dart_tool/ipa/Payload/
-          (cd .dart_tool/ipa && zip -qr "$GITHUB_WORKSPACE/playgta5-launcher-ios-unsigned.ipa" Payload)
+          python3 tool/package_ios.py --output playgta5-launcher-ios-unsigned.ipa
           unzip -l playgta5-launcher-ios-unsigned.ipa | grep -q 'Payload/Runner.app/Info.plist'
 
       - uses: actions/upload-artifact@v4
@@ -385,7 +383,7 @@ jobs:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version != '' && inputs.version || format('manual-build-{0}', github.run_number) }}
           draft: ${{ github.ref_type != 'tag' }}
           body_path: release-notes.md
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-experimental.') || contains(inputs.version, '-experimental.') }}
           generate_release_notes: true
           # Same list in publish-from-run below.
           files: |
@@ -445,7 +443,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           body_path: release-notes.md
           draft: ${{ !inputs.publish }}
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-experimental.') || contains(inputs.version, '-experimental.') }}
           generate_release_notes: true
           # Same list in release above.
           fail_on_unmatched_files: true

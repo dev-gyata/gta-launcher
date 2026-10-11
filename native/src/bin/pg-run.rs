@@ -94,7 +94,13 @@ fn main() -> Result<()> {
         args: engine_args,
         module_ints: Default::default(),
         heap_cap_gb: 16,
+        http_cache_mb: match std::env::var("PG_HTTP_CACHE_MB") {
+            Ok(value) => value.parse::<u64>()?,
+            Err(std::env::VarError::NotPresent) => 48,
+            Err(error) => return Err(error.into()),
+        },
         jit: std::env::var("PG_JIT").unwrap_or("on".into()),
+        gpu_diagnostics: std::env::var("PG_GPU_DIAGNOSTICS").is_ok_and(|v| v == "1"),
         allow_unknown_module: std::env::var("PG_ALLOW_UNKNOWN_WASM").is_ok_and(|v| v == "1"),
         start_mode: match std::env::var("PG_MODE").unwrap_or_default().as_str() {
             "" => 0,

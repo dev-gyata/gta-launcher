@@ -119,6 +119,10 @@ pub fn drain_hints(m: &impl TableMemory, table: u64) -> Result<Vec<(u32, u64, us
     Ok(out)
 }
 pub trait Backend: Send + Sync {
+    fn cache_bytes(&self) -> u64 {
+        0
+    }
+    fn trim_cache(&self) {}
     fn uses_prefetch(&self) -> bool {
         false
     }
@@ -144,7 +148,12 @@ pub struct Data {
     pub backend: Arc<dyn Backend>,
 }
 impl Data {
-    pub fn open(dir: Option<&std::path::Path>, url: Option<&str>, low: bool) -> Result<Self> {
+    pub fn open(
+        dir: Option<&std::path::Path>,
+        url: Option<&str>,
+        low: bool,
+        http_cache_bytes: usize,
+    ) -> Result<Self> {
         ensure!(
             dir.is_some() ^ url.is_some(),
             "data requires exactly one dir or url"
@@ -212,7 +221,12 @@ impl Data {
         let backend: Arc<dyn Backend> = if let Some(dir) = dir {
             Arc::new(disk::Disk::new(dir.to_owned(), files))
         } else {
-            Arc::new(http::Http::new(url.unwrap().to_owned(), files, sizes))
+            Arc::new(http::Http::with_cache_limit(
+                url.unwrap().to_owned(),
+                files,
+                sizes,
+                http_cache_bytes,
+            ))
         };
         Ok(Self {
             manifest,

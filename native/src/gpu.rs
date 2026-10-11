@@ -1,6 +1,8 @@
 //! Port of site/wgpu_worker.js: a single owner executes the D3D command ring.
 //! Producers never touch GPU objects; completion words use full memory64 addresses.
 pub mod bc_decode;
+mod conversion;
+pub mod diagnostics;
 pub mod formats;
 pub mod pipeline;
 mod presentation;
@@ -17,14 +19,84 @@ use resources::Resources;
 use std::{
     collections::HashSet,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+// Mirrors the recognized browser worker's world-scene heuristic: loading
+// screens draw around ten times; a world frame exceeds 300 draws. Native
+// pipelines compile synchronously, so there is no asynchronous warm-up timer.
+// This classifies scene readiness, not visual correctness or playable gameplay.
+fn classify_world_ready(
+    was_ready: bool,
+    trusted_engine: bool,
+    draws: u64,
+    presented: bool,
+) -> bool {
+    trusted_engine && (was_ready || (presented && draws > 300))
+}
+
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
-static SURFACE: Mutex<Option<SurfaceRequest>> = Mutex::new(None);
 static SURFACE_VERSION: AtomicU64 = AtomicU64::new(0);
+static SURFACE_CONTROL: SurfaceControl = SurfaceControl::new();
+
+#[derive(Default)]
+struct SurfaceState {
+    request: Option<SurfaceRequest>,
+    version: u64,
+    acknowledged: u64,
+    running: bool,
+    wake: Option<(crate::memory::Memory, u64)>,
+}
+struct SurfaceControl {
+    state: Mutex<SurfaceState>,
+    changed: Condvar,
+}
+impl SurfaceControl {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(SurfaceState {
+                request: None,
+                version: 0,
+                acknowledged: 0,
+                running: false,
+                wake: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+    fn begin(&self, wake: Option<(crate::memory::Memory, u64)>) -> Result<SurfaceWorker<'_>> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.running, "GPU surface owner already running");
+        state.running = true;
+        state.wake = wake;
+        Ok(SurfaceWorker(self))
+    }
+    fn acknowledge(&self, version: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.acknowledged = state.acknowledged.max(version);
+        self.changed.notify_all();
+    }
+    fn wait(&self, version: u64) {
+        let mut state = self.state.lock().unwrap();
+        while state.running && state.acknowledged < version {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+// The worker closure owns this guard before initialization begins. Its drop runs
+// after run() has destroyed Presentation, including on initialization errors.
+struct SurfaceWorker<'a>(&'a SurfaceControl);
+impl Drop for SurfaceWorker<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.running = false;
+        state.wake = None;
+        state.acknowledged = state.version;
+        self.0.changed.notify_all();
+    }
+}
 #[derive(Clone)]
 enum SurfaceRequest {
     #[cfg(feature = "window")]
@@ -56,12 +128,15 @@ pub(crate) static WINDOW_SURFACE: Mutex<Option<wgpu::Surface<'static>>> = Mutex:
 /// lets a Metal layer be attached to it, on that thread only.
 #[cfg(feature = "window")]
 pub fn set_window(window: Arc<winit::window::Window>) -> Result<()> {
-    *WINDOW_SURFACE.lock().unwrap() = Some(instance().create_surface(window.clone())?);
-    *SURFACE.lock().unwrap() = Some(SurfaceRequest::Window(window));
-    SURFACE_VERSION.fetch_add(1, Ordering::Release);
+    let surface = instance().create_surface(window.clone())?;
+    let mut state = SURFACE_CONTROL.state.lock().unwrap();
+    *WINDOW_SURFACE.lock().unwrap() = Some(surface);
+    state.request = Some(SurfaceRequest::Window(window));
+    state.version += 1;
+    SURFACE_VERSION.store(state.version, Ordering::Release);
     Ok(())
 }
-/// The caller owns the native surface and keeps it alive until the runtime stops.
+/// The caller owns the native surface and keeps it alive until detach_surface returns.
 /// # Safety
 /// handle must be a live CAMetalLayer (Apple) or ANativeWindow (Android).
 pub unsafe fn attach_surface(handle: *mut std::ffi::c_void, width: u32, height: u32) -> Result<()> {
@@ -77,19 +152,21 @@ pub unsafe fn attach_surface(handle: *mut std::ffi::c_void, width: u32, height: 
         )),
         "unsupported native surface platform"
     );
-    *SURFACE.lock().unwrap() = Some(SurfaceRequest::Native {
+    let mut state = SURFACE_CONTROL.state.lock().unwrap();
+    state.request = Some(SurfaceRequest::Native {
         handle: handle as usize,
         width,
         height,
     });
-    SURFACE_VERSION.fetch_add(1, Ordering::Release);
+    state.version += 1;
+    SURFACE_VERSION.store(state.version, Ordering::Release);
     Ok(())
 }
 pub fn set_suspended(value: bool) {
     SUSPENDED.store(value, Ordering::Release);
 }
 pub fn surface_size() -> Option<(u32, u32)> {
-    match SURFACE.lock().unwrap().as_ref() {
+    match SURFACE_CONTROL.state.lock().unwrap().request.as_ref() {
         #[cfg(feature = "window")]
         Some(SurfaceRequest::Window(w)) => {
             let s = w.inner_size();
@@ -103,8 +180,22 @@ pub fn is_suspended() -> bool {
     SUSPENDED.load(Ordering::Acquire)
 }
 pub fn detach_surface() {
-    *SURFACE.lock().unwrap() = None;
-    SURFACE_VERSION.fetch_add(1, Ordering::Release);
+    let (version, wake) = {
+        let mut state = SURFACE_CONTROL.state.lock().unwrap();
+        state.request = None;
+        state.version += 1;
+        SURFACE_VERSION.store(state.version, Ordering::Release);
+        // A window surface not yet taken by Presentation also has to be dropped.
+        #[cfg(feature = "window")]
+        {
+            *WINDOW_SURFACE.lock().unwrap() = None;
+        }
+        (state.version, state.wake.clone())
+    };
+    if let Some((memory, ring)) = wake {
+        let _ = memory.notify(ring);
+    }
+    SURFACE_CONTROL.wait(version);
 }
 pub fn start(r: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     let mut handles = r.handles.lock().unwrap();
@@ -112,19 +203,50 @@ pub fn start(r: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     if r.gpu_started.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
+    let owner = match SURFACE_CONTROL.begin(Some((r.memory.clone(), ring))) {
+        Ok(owner) => owner,
+        Err(error) => {
+            r.gpu_started.store(false, Ordering::Release);
+            return Err(error);
+        }
+    };
     let rt = r.clone();
     let h = std::thread::Builder::new()
         .name("pg-gpu".into())
         .spawn(move || {
+            let _owner = owner;
             if let Err(e) = run(&rt, ring, size) {
                 let _ = rt.memory.store(ring + 8, 2);
                 let _ = rt.memory.notify(ring + 8);
                 rt.crash(&e);
             }
-        })?;
+        });
+    let h = match h {
+        Ok(handle) => handle,
+        Err(error) => {
+            r.gpu_started.store(false, Ordering::Release);
+            return Err(error.into());
+        }
+    };
     handles.push(h);
     Ok(())
 }
+fn requested_features(supported: wgpu::Features) -> wgpu::Features {
+    let wanted = wgpu::Features::TEXTURE_COMPRESSION_BC
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8
+        | wgpu::Features::FLOAT32_FILTERABLE
+        | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::BGRA8UNORM_STORAGE
+        | wgpu::Features::DEPTH_CLIP_CONTROL
+        | wgpu::Features::DUAL_SOURCE_BLENDING
+        | wgpu::Features::CLIP_DISTANCES
+        | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+        // Native Metal supports packed/SNORM render targets even when the corresponding WebGPU feature is absent.
+        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D;
+    supported & wanted
+}
+
 fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     rt.memory.ptr(ring, size as usize)?;
     let initialized = (|| -> Result<_> {
@@ -133,18 +255,7 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))?;
-        let wanted = wgpu::Features::TEXTURE_COMPRESSION_BC
-            | wgpu::Features::DEPTH32FLOAT_STENCIL8
-            | wgpu::Features::FLOAT32_FILTERABLE
-            | wgpu::Features::INDIRECT_FIRST_INSTANCE
-            | wgpu::Features::BGRA8UNORM_STORAGE
-            | wgpu::Features::DEPTH_CLIP_CONTROL
-            | wgpu::Features::DUAL_SOURCE_BLENDING
-            | wgpu::Features::CLIP_DISTANCES
-            // as site/wgpu_worker.js initDevice: the HDR targets are rg11b10ufloat render targets
-            | wgpu::Features::RG11B10UFLOAT_RENDERABLE
-            | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D;
-        let features = adapter.features() & wanted;
+        let features = requested_features(adapter.features());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("pg-runtime"),
@@ -166,6 +277,9 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
             rt.memory.notify(ring + 8)?;
             let mut first = true;
             while !rt.stop.load(Ordering::Acquire) {
+                // There is no surface in failed-device mode, so detach is already safe.
+                let version = SURFACE_CONTROL.state.lock().unwrap().version;
+                SURFACE_CONTROL.acknowledge(version);
                 let head = rt.memory.load(ring)?;
                 if head != rt.memory.load(ring + 4)? {
                     if first {
@@ -188,12 +302,21 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     let error_copy = errors.clone();
     let mem = rt.memory.clone();
     let distinct = Mutex::new(HashSet::new());
+    let runtime_weak = Arc::downgrade(rt);
+    let diagnostic_errors = rt.gpu_diagnostic_recorder.clone();
     device.on_uncaptured_error(Arc::new(move |e| {
         error_copy.fetch_add(1, Ordering::Relaxed);
         if let Ok(w) = mem.word(ring + 16) {
             w.fetch_add(1, Ordering::Relaxed);
         }
         let message = e.to_string();
+        diagnostic_errors.record("uncaptured_gpu_error", Default::default());
+        if let Some(runtime) = runtime_weak.upgrade() {
+            diagnostics::retain_first_error(
+                &mut runtime.status.lock().unwrap().gpu_error,
+                &message,
+            );
+        }
         if distinct.lock().unwrap().insert(message.clone()) {
             crate::emit(&format!("[gpu] validation: {message}"));
         }
@@ -205,8 +328,20 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
         adapter.get_info()
     ));
     let mut resources = Resources::new(&device, &queue, bc_decode);
+    resources.set_diagnostics(rt.gpu_diagnostic_recorder.clone(), rt.trusted_engine);
+    let downlevel = adapter.get_downlevel_capabilities();
+    resources.indirect_execution = downlevel
+        .flags
+        .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+    resources.base_vertex_supported = downlevel.flags.contains(wgpu::DownlevelFlags::BASE_VERTEX);
+    if !resources.indirect_execution || !resources.base_vertex_supported {
+        crate::emit(&format!(
+            "[gpu] draw capability fallback: indirect={} base_vertex={}",
+            resources.indirect_execution, resources.base_vertex_supported
+        ));
+    }
     let mut draws = DrawEngine::new(&device, &queue, &rt.config)?;
-    let mut presentation = Presentation::new(instance, adapter);
+    let mut presentation = Presentation::new(instance, adapter, device.clone());
     let mut encoder = None;
     let m = &rt.memory;
     let mut tail = 64;
@@ -220,11 +355,36 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
     let mut frame_draws = 0;
     let mut last_draws = 0;
     let mut stats_t = Instant::now();
+    let mut memory_stats_t = Instant::now() - Duration::from_secs(3);
+    let mut diagnostic_suspended = SUSPENDED.load(Ordering::Acquire);
     let mut stats_frames = 0;
     let mut stats_draws = 0;
     let mut shot_t = Instant::now() - Duration::from_secs(10);
     let shot_dir = std::env::var_os("PG_SHOT_DIR").map(std::path::PathBuf::from);
     while !rt.stop.load(Ordering::Acquire) {
+        if memory_stats_t.elapsed() >= Duration::from_secs(3) {
+            let (textures, buffers) = resources.memory_bytes();
+            let scratch = resources.conversion_scratch_peak_bytes();
+            let mut status = rt.status.lock().unwrap();
+            status.estimated_gpu_texture_bytes = textures;
+            status.estimated_gpu_buffer_bytes = buffers;
+            status.peak_texture_conversion_scratch_bytes = scratch;
+            memory_stats_t = Instant::now();
+        }
+        let suspended_now = SUSPENDED.load(Ordering::Acquire);
+        if diagnostic_suspended != suspended_now {
+            diagnostic_suspended = suspended_now;
+            rt.gpu_diagnostic_recorder.record(
+                if suspended_now {
+                    "suspended"
+                } else {
+                    "resumed"
+                },
+                Default::default(),
+            );
+        }
+        // Surface lifecycle is independent of PRESENT commands and suspension.
+        presentation.synchronize()?;
         let head = m.load(ring)?;
         if head == tail {
             // nothing more is coming for now: an engine thread may be waiting for a query result
@@ -281,8 +441,28 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
                 }
             }
             7 => {
-                if !SUSPENDED.load(Ordering::Acquire) {
-                    presentation.present(p[0], &resources, &device, &queue, &mut encoder)?;
+                let presented = !SUSPENDED.load(Ordering::Acquire)
+                    && presentation.present(p[0], &resources, &device, &queue, &mut encoder)?;
+                if presented {
+                    let current_frame_draws = draws.draws - last_draws;
+                    let mut status = rt.status.lock().unwrap();
+                    status.presented_frames += 1;
+                    if let Some(texture) = resources.textures.get(&p[0]) {
+                        status.render_width = texture.width;
+                        status.render_height = texture.height;
+                    }
+                    let world_ready = classify_world_ready(
+                        status.world_ready,
+                        rt.trusted_engine,
+                        current_frame_draws,
+                        presented,
+                    );
+                    if world_ready && !status.world_ready {
+                        crate::emit(&format!(
+                            "[gpu] world-scene readiness heuristic: {current_frame_draws} draws in a presented frame"
+                        ));
+                    }
+                    status.world_ready = world_ready;
                 }
                 presentation::flush(&queue, &mut encoder);
                 draws.present();
@@ -294,6 +474,7 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
                     stats_draws = draws.draws;
                 } else {
                     frames += 1;
+
                     frame_draws = draws.draws - last_draws;
                     last_draws = draws.draws;
                     if frames == 1 {
@@ -403,4 +584,135 @@ fn run(rt: &Arc<Runtime>, ring: u64, size: u32) -> Result<()> {
         "[gpu] stopped: {frames} frames, last {frame_draws} draws/frame, {validation} validation errors"
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn world_readiness_requires_trusted_scene_and_successful_present_and_latches() {
+        assert!(!classify_world_ready(false, true, 10, true));
+        assert!(!classify_world_ready(false, true, 300, true));
+        assert!(!classify_world_ready(false, true, 301, false));
+        assert!(!classify_world_ready(false, false, 800, true));
+        assert!(classify_world_ready(false, true, 301, true));
+        // A loading/menu frame or a suspended/occluded surface after the first
+        // world frame must not restore launcher chrome.
+        assert!(classify_world_ready(true, true, 10, true));
+        assert!(classify_world_ready(true, true, 0, false));
+        assert!(!classify_world_ready(true, false, 800, true));
+    }
+
+    #[test]
+    fn detach_without_gpu_or_after_shutdown_does_not_wait() {
+        let control = SurfaceControl::new();
+        control.wait(1);
+        let owner = control.begin(None).unwrap();
+        control.state.lock().unwrap().version = 2;
+        drop(owner);
+        control.wait(3);
+        assert_eq!(control.state.lock().unwrap().acknowledged, 2);
+    }
+
+    #[test]
+    fn old_surface_acknowledgement_cannot_release_a_new_detach() {
+        let control = Arc::new(SurfaceControl::new());
+        let _owner = control.begin(None).unwrap();
+        let waiter = control.clone();
+        let (done, completed) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            waiter.wait(2);
+            done.send(()).unwrap();
+        });
+        control.acknowledge(1);
+        assert!(completed.recv_timeout(Duration::from_millis(30)).is_err());
+        control.acknowledge(2);
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_unblocks_detach_only_after_owned_resources_are_destroyed() {
+        struct Resource(Arc<AtomicBool>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let control = Arc::new(SurfaceControl::new());
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let (ready, started) = mpsc::channel();
+        let (exit, exiting) = mpsc::channel();
+        let worker_control = control.clone();
+        let worker_resource = destroyed.clone();
+        let worker = std::thread::spawn(move || {
+            let _owner = worker_control.begin(None).unwrap();
+            let _resource = Resource(worker_resource);
+            ready.send(()).unwrap();
+            exiting.recv().unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        let waiter_control = control.clone();
+        let waiter_resource = destroyed.clone();
+        let (done, completed) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiter_control.wait(1);
+            done.send(waiter_resource.load(Ordering::Acquire)).unwrap();
+        });
+        assert!(completed.recv_timeout(Duration::from_millis(30)).is_err());
+        exit.send(()).unwrap();
+        assert!(completed.recv_timeout(Duration::from_secs(1)).unwrap());
+        waiter.join().unwrap();
+        worker.join().unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod format_capability_tests {
+    use super::*;
+
+    #[test]
+    fn metal_native_formats_render_without_webgpu_rg11_feature() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let features =
+            requested_features(adapter.features() - wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+        let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: features,
+            ..Default::default()
+        }))
+        .unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for format in [
+            wgpu::TextureFormat::Rg11b10Ufloat,
+            wgpu::TextureFormat::Rgba8Snorm,
+        ] {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("game packed render target"),
+                size: wgpu::Extent3d {
+                    width: 16,
+                    height: 16,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            texture.create_view(&Default::default());
+        }
+        let error = pollster::block_on(scope.pop());
+        assert!(
+            error.is_none(),
+            "packed native render targets failed validation: {error:?}"
+        );
+    }
 }

@@ -1,17 +1,21 @@
 # Native runtime core
 
-Piece 1 of [the approved runtime design](../docs/superpowers/specs/2026-10-10-native-runtime-design.md).
 This crate hosts the unmodified memory64, shared-memory Emscripten module with
-Wasmtime 49.0.2 and Cranelift. GPU commands are drained, audio is ignored, and the
-input block publishes focus and a 1280×720 window. The engine waits for its loading
-screen choice; there is no rendering or gameplay input yet.
+Wasmtime 49.0.2 and Cranelift. Native game views render on macOS, Android and iOS 18+.
+CPAL 0.16 plays the shared stereo audio ring through CoreAudio or AAudio, with
+device conversion, underrun silence and lifecycle suspension. Keyboard, mouse,
+physical controllers and mobile touch controls feed the engine's input paths.
+Direct analog overrides require the recognized module hash and validated layout.
+See [sound and controls verification](../docs/native-sound-controls.md).
+See [iOS verification and signing requirements](../docs/native-ios-verification.md)
+for Apple Silicon Simulator support and physical-device acceptance results.
 
 ## Run on Apple Silicon
 
 ```sh
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 cd native
-cargo run --release --bin pg-run -- /Users/airdev/Downloads/playgta5-offline/mirror/playgta5.com
+cargo run --release --bin pg-run -- <GAME_MIRROR_PATH>
 ```
 
 The mirror is read-only. Default arguments match `site/homepage.html`. Append
@@ -42,7 +46,8 @@ configuration under Pulley, so it does not boot; see [measurements](MEASUREMENTS
 `pg_start` accepts the JSON configuration from the design and prepares the runtime
 on a background thread. Its return value reports whether startup was accepted;
 poll `pg_status` for compilation, running state, or startup errors. The status
-pointer must be copied before the next status call. Surface attachment is a stub.
+pointer must be copied before the next status call. Surface detach waits for the
+render worker to release its surface before the platform releases the window.
 Desktop stop uses epochs, wakes atomic waiters, and joins workers. Phone stop
 returns -1, as required by the design.
 
@@ -69,8 +74,8 @@ cargo build --target aarch64-apple-ios
 Android builds require the NDK compiler/linker, for example:
 
 ```sh
-export ANDROID_NDK_HOME=/Users/airdev/Library/Android/sdk/ndk/28.2.13676358
-export CC_aarch64_linux_android=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang
+export ANDROID_NDK_HOME="<ANDROID_NDK_PATH>"
+export CC_aarch64_linux_android=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android26-clang
 export AR_aarch64_linux_android=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
 cargo build --target aarch64-linux-android
@@ -101,5 +106,5 @@ Startup exception and pthread fixtures verify the risky ordering. Longer-running
 engine behavior, asynchronous main-thread proxy scheduling, device memory limits,
 and phone JIT availability still need validation in later integration work.
 Render/audio QoS promotion currently uses engine log role prefixes. Dependency
-notices must be included when the launcher integrates this crate; the Flutter app
-has not been changed in this piece.
+notices are bundled with the Flutter launcher. Audio dependency notices are in
+[THIRD_PARTY_NOTICES_AUDIO.md](THIRD_PARTY_NOTICES_AUDIO.md).

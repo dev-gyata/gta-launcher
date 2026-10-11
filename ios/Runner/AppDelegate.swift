@@ -14,6 +14,12 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NativeGameView") {
+      NativeGameViewFactory.register(with: registrar)
+    }
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "NativeGameControls") {
+      NativeGameControls.register(with: registrar)
+    }
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "FolderAccess") {
       let channel = FlutterMethodChannel(name: FolderAccess.channelName, binaryMessenger: registrar.messenger())
       channel.setMethodCallHandler { [weak self] call, result in self?.folderAccess.handle(call, result: result) }

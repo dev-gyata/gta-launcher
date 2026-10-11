@@ -20,10 +20,24 @@ fn fixture(wat: &str) -> Result<Arc<Runtime>> {
         args: vec![],
         module_ints: Default::default(),
         heap_cap_gb: 3,
+        http_cache_mb: 48,
         jit: "on".into(),
         allow_unknown_module: true,
+        gpu_diagnostics: false,
         start_mode: 0,
     })
+}
+
+#[test]
+fn first_runtime_failure_is_retained_and_audio_stays_suspended() -> Result<()> {
+    let r = fixture(r#"(module (import "env" "memory" (memory i64 1 49152 shared)))"#)?;
+    r.crash(&anyhow::anyhow!("first render failure"));
+    r.crash(&anyhow::anyhow!("secondary worker failure"));
+    assert_eq!(r.status.lock().unwrap().crash, "first render failure");
+    assert!(r.crashed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(r.audio.status().suspended);
+    std::fs::remove_dir_all(&r.config.build_dir)?;
+    Ok(())
 }
 
 #[test]
@@ -43,8 +57,10 @@ fn a_module_other_than_the_known_build_is_refused() -> anyhow::Result<()> {
         args: vec![],
         module_ints: Default::default(),
         heap_cap_gb: 3,
+        http_cache_mb: 48,
         jit: "on".into(),
         allow_unknown_module: false,
+        gpu_diagnostics: false,
         start_mode: 0,
     });
     let message = format!(

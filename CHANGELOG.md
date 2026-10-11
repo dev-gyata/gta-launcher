@@ -5,9 +5,26 @@ All notable changes to the playgta5 Launcher. Each release on the [Releases page
 
 ## [Unreleased]
 
+## [1.5.0-experimental.1] - 2026-10-11
+
 ### Added
 
-- Experimental **Play natively** on Apple Silicon Macs and 64-bit ARM Android: runs the game outside a browser with the launcher's own runtime (Wasmtime and wgpu), from a mirror folder or from the running server (any source). Slower than Chrome for now; the first start compiles the game's code; no sound and no touch controls yet. Android phones with little memory are still closed by the system while the world loads. The runtime is also built into the iOS app, where it has no game view yet.
+- Experimental native gameplay on Apple Silicon Mac, ARM64 Android and iOS 18+, with stereo audio, standard physical-controller support and mobile touch controls. Native play supports local folders and prepared-server sources without opening a browser.
+- Optional **Low-end phone** preset: low graphics, shadows off, half-resolution rendering, 30 FPS cap and an 8 MiB HTTP prefetch cache. Saved settings change only when applying the preset.
+- Gameplay hides the startup bar; a safe-area launcher menu exposes diagnostics and exit. Fatal errors remain visible and release input, audio and vibration.
+- Apple Silicon iOS Simulator support and unsigned device IPA packaging with preserved memory entitlement metadata. Device signing must authorize the capabilities; sideloaded native gameplay requires JIT.
+
+### Changed
+
+- Stream module hashing, release compilation bytes before instantiation, bound HTTP prefetch and tile CPU texture conversion with at most 4 MiB scratch. Reuse indirect-draw staging storage.
+- Respect scaled engine/input dimensions, wait for landscape before creating the mobile surface, and keep its bounds stable when startup chrome disappears.
+- Retain the first runtime/GPU failure and provide bounded, opt-in readback diagnostics. Documentation and included evidence are sanitized.
+
+### Verification and limits
+
+- Simulator completed a ten-minute GTA V world test with touch input, audio sample delivery and background/resume. Mac rendering/audio integration passed. See [the verification report](docs/verification/native-mobile-2026-10-11.md) for measurements and acceptance limits.
+- Native gameplay remains **Experimental**. Historical mobile allocator/readback crashes remain under investigation. Physical-device iOS signing/JIT and controller gameplay have not been accepted; the Mac's Bluetooth controller was detected but was not forwarded to the available Simulator preview. Android release compilation passed; further Redmi testing was stopped at the user's request.
+- The iOS IPA is **unsigned** and cannot be installed directly. No game assets are bundled.
 
 ## [1.4.3] - 2026-10-09
 
@@ -82,7 +99,7 @@ All notable changes to the playgta5 Launcher. Each release on the [Releases page
 - Game sources: a local folder, an HTTP mirror, or a magnet link (bundled torrent engine that downloads only the pieces the game asks for, ZIP mirrors supported).
 - In-app play on macOS and Windows; browser play on Linux.
 
-[Unreleased]: https://github.com/dev-gyata/gta-launcher/compare/v1.4.3...HEAD
+[Unreleased]: https://github.com/dev-gyata/gta-launcher/compare/v1.5.0-experimental.1...HEAD
 [1.4.3]: https://github.com/dev-gyata/gta-launcher/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/dev-gyata/gta-launcher/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/dev-gyata/gta-launcher/compare/v1.4.0...v1.4.1
@@ -91,3 +108,5 @@ All notable changes to the playgta5 Launcher. Each release on the [Releases page
 [1.2.0]: https://github.com/dev-gyata/gta-launcher/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dev-gyata/gta-launcher/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/dev-gyata/gta-launcher/releases/tag/v1.0.0
+
+[1.5.0-experimental.1]: https://github.com/dev-gyata/gta-launcher/compare/v1.4.3...v1.5.0-experimental.1

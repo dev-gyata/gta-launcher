@@ -64,6 +64,7 @@ class GameOptions {
     this.touch = TouchControls.auto,
     this.skipDeviceCheck = false,
     this.engineBuild = EngineBuild.auto,
+    this.httpCacheMb = 48,
   });
 
   final StartMode startMode;
@@ -89,28 +90,48 @@ class GameOptions {
   final bool skipDeviceCheck;
   final EngineBuild engineBuild;
 
+  /// Native HTTP prefetch budget. Independent of browser graphics settings.
+  final int httpCacheMb;
+
+  GameOptions lowEndPhone() => copyWith(
+    graphics: GraphicsProfile.low,
+    lowMemoryShadows: false,
+    renderScale: 0.5,
+    frameCap: FrameCap.fps30,
+    httpCacheMb: 8,
+  );
+
   static const defaults = GameOptions();
 
   /// The defaults on this platform: phones and tablets run the 32-bit engine build (steadier, and the only one WebKit can run) unless
   /// the player picks 64-bit.
-  static GameOptions get platformDefaults => isMobile ? const GameOptions(engineBuild: EngineBuild.mem32) : defaults;
+  static GameOptions get platformDefaults =>
+      isMobile ? const GameOptions(engineBuild: EngineBuild.mem32) : defaults;
 
   /// The engine build actually used: iPhone/iPad (WebKit) cannot run 64-bit, so a 64-bit choice saved elsewhere falls back to 32-bit there.
   EngineBuild get effectiveEngineBuild =>
-      Platform.isIOS && engineBuild == EngineBuild.mem64 ? EngineBuild.mem32 : engineBuild;
+      Platform.isIOS && engineBuild == EngineBuild.mem64
+      ? EngineBuild.mem32
+      : engineBuild;
 
   /// How many options differ from this platform's defaults (shown on the Game options button).
   int get changedCount {
     final mine = query, base = platformDefaults.query;
-    return {...mine.keys, ...base.keys}.where((k) => mine[k] != base[k]).length;
+    return {
+          ...mine.keys,
+          ...base.keys,
+        }.where((k) => mine[k] != base[k]).length +
+        (httpCacheMb != platformDefaults.httpCacheMb ? 1 : 0);
   }
 
   /// The URL query for the game page; empty when everything is default.
   Map<String, String> get query => {
     if (startMode == StartMode.story) 'mode': 'story',
-    if (startMode == StartMode.sandbox || startMode == StartMode.sandboxTestMap) 'mode': 'sandbox',
+    if (startMode == StartMode.sandbox || startMode == StartMode.sandboxTestMap)
+      'mode': 'sandbox',
     if (startMode == StartMode.sandboxTestMap) 'map': 'env_test',
-    if (newGame && (startMode == StartMode.story || startMode == StartMode.ask)) 'newgame': '1',
+    if (newGame && (startMode == StartMode.story || startMode == StartMode.ask))
+      'newgame': '1',
     if (graphics == GraphicsProfile.low) 'low': '1',
     if (graphics == GraphicsProfile.full) 'low': '0',
     if (lowMemoryShadows && graphics != GraphicsProfile.full) 'shadows': '1',
@@ -134,7 +155,8 @@ class GameOptions {
     return q.isEmpty ? url : url.replace(queryParameters: q);
   }
 
-  static String _number(double value) => value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  static String _number(double value) =>
+      value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
 
   GameOptions copyWith({
     StartMode? startMode,
@@ -149,6 +171,7 @@ class GameOptions {
     TouchControls? touch,
     bool? skipDeviceCheck,
     EngineBuild? engineBuild,
+    int? httpCacheMb,
   }) => GameOptions(
     startMode: startMode ?? this.startMode,
     newGame: newGame ?? this.newGame,
@@ -162,6 +185,7 @@ class GameOptions {
     touch: touch ?? this.touch,
     skipDeviceCheck: skipDeviceCheck ?? this.skipDeviceCheck,
     engineBuild: engineBuild ?? this.engineBuild,
+    httpCacheMb: httpCacheMb ?? this.httpCacheMb,
   );
 
   String toJson() => jsonEncode({
@@ -177,6 +201,7 @@ class GameOptions {
     'touch': touch.name,
     'skipDeviceCheck': skipDeviceCheck,
     'engineBuild': engineBuild.name,
+    'httpCacheMb': httpCacheMb,
   });
 
   /// Unknown or missing values fall back to the defaults, so settings saved
@@ -184,7 +209,9 @@ class GameOptions {
   factory GameOptions.fromJson(String? source) {
     Map<String, Object?> m;
     try {
-      m = source == null ? const {} : (jsonDecode(source) as Map).cast<String, Object?>();
+      m = source == null
+          ? const {}
+          : (jsonDecode(source) as Map).cast<String, Object?>();
     } on FormatException {
       m = const {};
     }
@@ -204,11 +231,25 @@ class GameOptions {
       renderScale: number('renderScale', 1.0, 0.5, 1.0),
       frameCap: pick(FrameCap.values, 'frameCap', FrameCap.fps60),
       showFps: flag('showFps'),
-      controller: pick(ControllerMode.values, 'controller', ControllerMode.native),
+      controller: pick(
+        ControllerMode.values,
+        'controller',
+        ControllerMode.native,
+      ),
       lookSensitivity: number('lookSensitivity', 1.0, 0.25, 3.0),
       touch: pick(TouchControls.values, 'touch', TouchControls.auto),
       skipDeviceCheck: flag('skipDeviceCheck'),
-      engineBuild: pick(EngineBuild.values, 'engineBuild', platformDefaults.engineBuild),
+      engineBuild: pick(
+        EngineBuild.values,
+        'engineBuild',
+        platformDefaults.engineBuild,
+      ),
+      httpCacheMb:
+          m['httpCacheMb'] is int &&
+              (m['httpCacheMb'] as int) >= 0 &&
+              (m['httpCacheMb'] as int) <= 48
+          ? m['httpCacheMb'] as int
+          : 48,
     );
   }
 }

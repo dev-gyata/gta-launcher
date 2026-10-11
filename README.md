@@ -10,7 +10,6 @@ A desktop app for Windows, macOS and Linux that serves local folders, remote HTT
 
 ## Screenshots
 
-![macOS launcher showing Local, HTTP and Magnet source controls, torrent cache usage, and an invalid local folder warning](docs/screenshots/launcher.png)
 
 Launcher on macOS. The selected local folder is invalid, so Start is disabled until a compatible mirror is chosen.
 

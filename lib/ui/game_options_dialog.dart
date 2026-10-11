@@ -8,9 +8,16 @@ import '../services/game_options.dart';
 /// Edits the game options (passed to the game page as URL options).
 /// Pops with the new options, or null when cancelled.
 class GameOptionsDialog extends StatefulWidget {
-  const GameOptionsDialog({super.key, required this.initial});
+  const GameOptionsDialog({
+    super.key,
+    required this.initial,
+    this.mobile = false,
+  });
 
   final GameOptions initial;
+
+  /// Allows mobile presentation to be tested without overriding dart:io.
+  final bool mobile;
 
   @override
   State<GameOptionsDialog> createState() => _GameOptionsDialogState();
@@ -32,6 +39,7 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: DropdownButtonFormField<T>(
+        key: ValueKey((label, value)),
         initialValue: value,
         isExpanded: true,
         decoration: InputDecoration(
@@ -43,7 +51,11 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
         ),
         items: [
           for (final e in options.entries)
-            DropdownMenuItem(value: e.key, enabled: !disabled.contains(e.key), child: Text(e.value)),
+            DropdownMenuItem(
+              value: e.key,
+              enabled: !disabled.contains(e.key),
+              child: Text(e.value),
+            ),
         ],
         onChanged: (v) {
           if (v != null) onChanged(v);
@@ -66,14 +78,30 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('$label: ${text(value)}', style: Theme.of(context).textTheme.bodyMedium),
-          Slider(value: value, min: min, max: max, divisions: divisions, label: text(value), onChanged: onChanged),
+          Text(
+            '$label: ${text(value)}',
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          Slider(
+            value: value,
+            min: min,
+            max: max,
+            divisions: divisions,
+            label: text(value),
+            onChanged: onChanged,
+          ),
         ],
       ),
     );
   }
 
-  Widget _switch(String label, bool value, ValueChanged<bool> onChanged, {String? help, bool enabled = true}) {
+  Widget _switch(
+    String label,
+    bool value,
+    ValueChanged<bool> onChanged, {
+    String? help,
+    bool enabled = true,
+  }) {
     return SwitchListTile(
       contentPadding: EdgeInsets.zero,
       title: Text(label),
@@ -91,7 +119,8 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
   @override
   Widget build(BuildContext context) {
     final o = _o;
-    final storyStart = o.startMode == StartMode.story || o.startMode == StartMode.ask;
+    final storyStart =
+        o.startMode == StartMode.story || o.startMode == StartMode.ask;
     return AlertDialog(
       title: const Text('Game options'),
       scrollable: true,
@@ -111,10 +140,22 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
               'New game',
               o.newGame && storyStart,
               (v) => _set(o.copyWith(newGame: v)),
-              help: 'Story Mode starts a new game instead of loading the last save',
+              help:
+                  'Story Mode starts a new game instead of loading the last save',
               enabled: storyStart,
             ),
             _heading('Graphics'),
+            if (isMobile || widget.mobile) ...[
+              OutlinedButton.icon(
+                key: const Key('low-end-phone-preset'),
+                onPressed: () => _set(_o.lowEndPhone()),
+                icon: const Icon(Icons.battery_saver),
+                label: const Text('Apply Low-end phone preset'),
+              ),
+              const Text(
+                'Low memory, no shadows, 50% resolution, 30 FPS and a smaller native data cache.',
+              ),
+            ],
             _choice(
               'Quality profile',
               o.graphics,
@@ -124,7 +165,8 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
                 GraphicsProfile.full: 'Full',
               },
               (v) => _set(o.copyWith(graphics: v)),
-              help: 'Low memory: smaller textures, no shadows, fewer threads (automatic on devices with 4 GB or less)',
+              help:
+                  'Low memory: smaller textures, no shadows, fewer threads (automatic on devices with 4 GB or less)',
             ),
             _switch(
               'Shadows in low memory',
@@ -180,14 +222,32 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
               (v) => _set(o.copyWith(lookSensitivity: v)),
             ),
             _heading('Advanced'),
+            if (isMobile || widget.mobile)
+              _choice(
+                'Native data cache',
+                o.httpCacheMb,
+                {
+                  8: '8 MiB (Low-end phone)',
+                  48: '48 MiB (default)',
+                  if (o.httpCacheMb != 8 && o.httpCacheMb != 48)
+                    o.httpCacheMb: '${o.httpCacheMb} MiB',
+                },
+                (v) => _set(o.copyWith(httpCacheMb: v)),
+                help:
+                    'Prefetched game data retained by the native runtime. Applies on the next start.',
+              ),
             // Phones and tablets: 32-bit is the selected default (no "Automatic"); iPhone/iPad cannot run 64-bit at all.
             if (isMobile)
               _choice(
                 'Engine build',
-                o.effectiveEngineBuild == EngineBuild.mem64 ? EngineBuild.mem64 : EngineBuild.mem32,
+                o.effectiveEngineBuild == EngineBuild.mem64
+                    ? EngineBuild.mem64
+                    : EngineBuild.mem32,
                 {
                   EngineBuild.mem32: '32-bit (recommended)',
-                  EngineBuild.mem64: Platform.isIOS ? '64-bit (not supported on iPhone/iPad)' : '64-bit',
+                  EngineBuild.mem64: Platform.isIOS
+                      ? '64-bit (not supported on iPhone/iPad)'
+                      : '64-bit',
                 },
                 (v) => _set(o.copyWith(engineBuild: v)),
                 disabled: Platform.isIOS ? const {EngineBuild.mem64} : const {},
@@ -198,7 +258,11 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
               _choice(
                 'Engine build',
                 o.engineBuild,
-                const {EngineBuild.auto: 'Automatic', EngineBuild.mem64: '64-bit', EngineBuild.mem32: '32-bit'},
+                const {
+                  EngineBuild.auto: 'Automatic',
+                  EngineBuild.mem64: '64-bit',
+                  EngineBuild.mem32: '32-bit',
+                },
                 (v) => _set(o.copyWith(engineBuild: v)),
                 help:
                     'Automatic: 64-bit in Chrome and Edge, 32-bit in Safari. 32-bit is converted once on first start, '
@@ -208,15 +272,25 @@ class _GameOptionsDialogState extends State<GameOptionsDialog> {
               'Skip the device check',
               o.skipDeviceCheck,
               (v) => _set(o.copyWith(skipDeviceCheck: v)),
-              help: 'Start even if the device seems to lack something the game needs',
+              help:
+                  'Start even if the device seems to lack something the game needs',
             ),
           ],
         ),
       ),
       actions: [
-        TextButton(onPressed: () => _set(GameOptions.platformDefaults), child: const Text('Reset')),
-        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.of(context).pop(_o), child: const Text('Save')),
+        TextButton(
+          onPressed: () => _set(GameOptions.platformDefaults),
+          child: const Text('Reset'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_o),
+          child: const Text('Save'),
+        ),
       ],
     );
   }

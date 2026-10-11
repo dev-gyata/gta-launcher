@@ -8,6 +8,7 @@ pub mod engine;
 pub mod ffi;
 pub mod gpu;
 pub mod input;
+pub mod pad;
 pub mod threads;
 pub mod userdata;
 pub fn footprint_mb() -> u64 {

@@ -74,6 +74,33 @@ Future<Settings> pumpLauncher(
 }
 
 void main() {
+  testWidgets('native HTTP launch prepares the source without Start', (
+    tester,
+  ) async {
+    final manager = PendingManager();
+    await pumpLauncher(tester, manager);
+    await tester.tap(find.text('HTTP'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('source-input')),
+      'https://example.com/game/',
+    );
+    await tester.pump();
+    final native = find.widgetWithText(OutlinedButton, 'Play natively');
+    expect(native, findsOneWidget);
+    expect(tester.widget<OutlinedButton>(native).onPressed, isNotNull);
+    await tester.tap(native);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Reading metadata'), findsOneWidget);
+    await tester.tap(find.text('Stop'));
+    await tester.pump();
+    expect(manager.cancellation!.cancelled, isTrue);
+    manager.completed.completeError(const SourceCancelled());
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Could not start'), findsNothing);
+  });
+
   testWidgets(
     'remote input survives source switches and cache can be cleared',
     (tester) async {

@@ -7,11 +7,32 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import android.view.KeyEvent
+import android.view.MotionEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var gameControls: NativeGameControls? = null
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        if (gameControls?.key(event) == true) true else super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        if (gameControls?.motion(event) == true) true else super.dispatchGenericMotionEvent(event)
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // The Dart runtime queues expendable-cache cleanup on its worker.
+        gameControls?.memoryPressure()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        gameControls?.memoryPressure()
+    }
+
     /** Starts the service once the notification permission request is answered (granted or not). */
     private var afterPermission: (() -> Unit)? = null
 
@@ -29,6 +50,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        gameControls = NativeGameControls(this, flutterEngine.dartExecutor.binaryMessenger)
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "playgta5/native_game_view",
             NativeGameView.Factory(flutterEngine.dartExecutor.binaryMessenger),
@@ -117,6 +139,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        gameControls?.dispose()
+        gameControls = null
         ServerService.onStop = null
         super.cleanUpFlutterEngine(flutterEngine)
     }

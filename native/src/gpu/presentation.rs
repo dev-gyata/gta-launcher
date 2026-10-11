@@ -1,6 +1,6 @@
 //! Offscreen back buffers survive surface loss; screenshots always read that target.
 pub use super::resources::flush;
-use super::{Resources, SURFACE, SURFACE_VERSION, SurfaceRequest};
+use super::{Resources, SURFACE_CONTROL, SURFACE_VERSION, SurfaceRequest};
 use anyhow::{Result, ensure};
 use std::{path::Path, sync::atomic::Ordering};
 use wgpu::*;
@@ -113,6 +113,7 @@ pub fn clear_ds(
 pub struct Presentation {
     instance: Instance,
     adapter: Adapter,
+    device: Device,
     surface: Option<Surface<'static>>,
     request: Option<SurfaceRequest>,
     version: u64,
@@ -121,10 +122,11 @@ pub struct Presentation {
     sampler: Option<Sampler>,
 }
 impl Presentation {
-    pub fn new(instance: Instance, adapter: Adapter) -> Self {
+    pub fn new(instance: Instance, adapter: Adapter, device: Device) -> Self {
         Self {
             instance,
             adapter,
+            device,
             surface: None,
             request: None,
             version: u64::MAX,
@@ -133,20 +135,35 @@ impl Presentation {
             sampler: None,
         }
     }
-    fn attach(&mut self) -> Result<()> {
-        let version = SURFACE_VERSION.load(Ordering::Acquire);
-        if version == self.version {
+    pub fn synchronize(&mut self) -> Result<()> {
+        if SURFACE_VERSION.load(Ordering::Acquire) == self.version {
             return Ok(());
+        }
+        let (version, request, window_surface) = {
+            let state = SURFACE_CONTROL.state.lock().unwrap();
+            #[cfg(feature = "window")]
+            let window_surface = if matches!(state.request, Some(SurfaceRequest::Window(_))) {
+                super::WINDOW_SURFACE.lock().unwrap().take()
+            } else {
+                None
+            };
+            #[cfg(not(feature = "window"))]
+            let window_surface: Option<Surface<'static>> = None;
+            (state.version, state.request.clone(), window_surface)
+        };
+        // Finish submitted blits/presents before destroying their surface. No
+        // surface frame survives present(), and this thread is the only presenter.
+        if self.surface.is_some() {
+            self.device.poll(PollType::wait_indefinitely())?;
         }
         self.surface = None;
         self.config = None;
         self.blit = None;
-        self.request = SURFACE.lock().unwrap().clone();
-        self.version = version;
+        self.request = request;
         self.surface = match &self.request {
             // made on the window's own thread by set_window
             #[cfg(feature = "window")]
-            Some(SurfaceRequest::Window(_)) => super::WINDOW_SURFACE.lock().unwrap().take(),
+            Some(SurfaceRequest::Window(_)) => window_surface,
             Some(SurfaceRequest::Native { handle, .. }) => {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
@@ -185,6 +202,12 @@ impl Presentation {
             }
             None => None,
         };
+        #[cfg(not(feature = "window"))]
+        let _ = window_surface;
+        self.version = version;
+        // A newer request may have arrived during polling/creation; only this
+        // snapshot is acknowledged, leaving its detach caller waiting safely.
+        SURFACE_CONTROL.acknowledge(version);
         Ok(())
     }
     pub fn present(
@@ -194,13 +217,13 @@ impl Presentation {
         d: &Device,
         q: &Queue,
         e: &mut Option<CommandEncoder>,
-    ) -> Result<()> {
-        self.attach()?;
+    ) -> Result<bool> {
+        self.synchronize()?;
         let Some(surface) = &self.surface else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(t) = r.textures.get(&id) else {
-            return Ok(());
+            return Ok(false);
         };
         let (w, h) = match &self.request {
             #[cfg(feature = "window")]
@@ -212,7 +235,7 @@ impl Presentation {
             None => (t.width, t.height),
         };
         if w == 0 || h == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self
             .config
@@ -246,11 +269,11 @@ impl Presentation {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 surface.configure(d, self.config.as_ref().unwrap());
-                return Ok(());
+                return Ok(false);
             }
         };
         let format = self.config.as_ref().unwrap().format;
@@ -307,7 +330,16 @@ impl Presentation {
         }
         flush(q, e);
         q.present(frame);
-        Ok(())
+        Ok(true)
+    }
+}
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        if self.surface.is_some() {
+            // Also cover errors that exit run() before its normal queue drain.
+            let _ = self.device.poll(PollType::wait_indefinitely());
+            self.surface = None;
+        }
     }
 }
 pub fn screenshot(

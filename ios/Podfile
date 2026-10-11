@@ -1,6 +1,6 @@
 # Uncomment this line to define a global platform for your project
-# iOS 26: WebGPU in WKWebView, which the game needs
-platform :ios, '26.0'
+# Native play supports iOS 18; browser gameplay is checked for WebGPU at runtime.
+platform :ios, '18.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -42,7 +42,7 @@ post_install do |installer|
     flutter_additional_ios_build_settings(target)
     # Plugins declare older minimums that Xcode 27 no longer builds for; raise them to the app's.
     target.build_configurations.each do |config|
-      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '26.0'
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '18.0'
     end
   end
 end
