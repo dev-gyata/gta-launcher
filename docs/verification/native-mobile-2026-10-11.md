@@ -79,7 +79,7 @@ The iPhone 11 on iOS 18.0.1 still needs an authorizing provisioning profile, sig
 ## Artifacts and reproduction
 
 - Unsigned device IPA: `build/ios/ipa/playgta5-launcher-ios-unsigned.ipa`, approximately 17.3 MiB. Runtime bundled; both memory entitlement keys preserved in `SigningEntitlements.plist`. Packaging normalizes Flutter-generated runtime framework metadata to the binary's actual iOS 18 floor. Metadata alone grants no signing capability.
-- Android arm64 APK: `build/app/outputs/flutter-apk/app-release.apk`, approximately 40.3 MiB. Other architectures are excluded from this artifact.
+- Android arm64 APK: `build/app/outputs/flutter-apk/app-release.apk`, approximately 40.3 MiB. Flutter application code and the game runtime target ARM64. Some ancillary plugin libraries also contain other ABIs; these do not provide a runnable launcher on those architectures.
 - Packaged app version: `1.5.0+9`; release tag: `v1.5.0-experimental.1`.
 - Normal Simulator launcher: `build/ios/iphonesimulator/Runner.app`, refreshed after integration testing.
 
